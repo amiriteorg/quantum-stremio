@@ -7,6 +7,7 @@ import { normalizeConfig } from "../src/core/config.js";
 import { apibaySource } from "../src/sources/torrent/apibay.js";
 import { knabenSource } from "../src/sources/torrent/knaben.js";
 import { createNewznabSource } from "../src/sources/nzb/newznab.js";
+import { buildSources } from "../src/sources/index.js";
 import { runSearch } from "../src/pipeline/search.js";
 import type { SourceContext } from "../src/sources/types.js";
 
@@ -144,6 +145,14 @@ test("newznab source parses RSS items into NZB candidates", async () => {
   assert.equal(rows[0]?.nzbUrl, "https://nzb.life/get/nzb-123");
   assert.equal(rows[0]?.size, 1_500_000_000);
   assert.equal(rows[0]?.parsed.quality, "720p");
+});
+
+test("NZB aggregators are only queried when a Usenet-capable debrid account exists", () => {
+  const indexer = { name: "nzb.life", url: "https://nzb.life/api", key: "NZBKEY", categories: [2000, 5000] };
+  const torrentOnly = buildSources(normalizeConfig({ debrid: { realdebrid: "RD" }, newznab: [indexer] }));
+  assert.ok(!torrentOnly.some((source) => source.id === "newznab:nzb.life"));
+  const usenet = buildSources(normalizeConfig({ debrid: { torbox: "TB" }, newznab: [indexer] }));
+  assert.ok(usenet.some((source) => source.id === "newznab:nzb.life"));
 });
 
 test("torrent sources keep mainstream titles with ambiguous words out of the adult filter", async () => {

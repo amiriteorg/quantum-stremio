@@ -165,7 +165,9 @@ All sources are on by default. Only values that differ from the default are stor
 | `prowlarr` | `{ url, key, indexerIds? }` | Dropped unless both `url` and `key` are set. `indexerIds`: up to 50 integers. |
 | `easynews` | `{ username, password }` | Dropped unless both are set. Easynews searches and streams Usenet itself, so no indexer or debrid is needed. Streams are played through the server's proxy, which adds the login as a header; the password never reaches the player. |
 
-NZB results need a Usenet-capable debrid provider: **TorBox** or **Offcloud**.
+NZB results need a Usenet-capable debrid provider: **TorBox** or **Offcloud**. Newznab aggregators
+(such as nzb.life) are only queried when one of those accounts is configured; torrent-only users
+do not pay the search latency or rate-limit cost.
 
 ## Anime
 
@@ -232,9 +234,10 @@ Keep2Share, TezFiles, Rapidgator, Nitroflare, DDownload and the wider set of 150
 (Mega, Dropbox, Google Drive, ClicknUpload, Filer.net, UploadGig, Fikper, …) are unlocked by the
 debrid providers that still list them (the server refreshes Real-Debrid's, TorBox's, AllDebrid's,
 Debrid-Link's and Premiumize's published host lists every six hours; Offcloud follows its
-documented list; a verified snapshot covers cold starts), so a hoster login is optional. FileJoker is no longer listed by the major debrid services and needs its own login. Links
-whose host nothing in the document can open are kept but labelled
-"Needs debrid", and rank below links the visitor can actually play.
+documented list; a verified snapshot covers cold starts), so a hoster login is optional. FileJoker is no longer listed by the major debrid services and needs its own login. K2S/TezFiles
+auth tokens and successful FileJoker login sessions are cached per account (short TTL) so multiple
+links do not trigger a login per play. Links whose host nothing in the document can open are kept
+but labelled "Needs debrid", and rank below links the visitor can actually play.
 
 ### `files.index`
 

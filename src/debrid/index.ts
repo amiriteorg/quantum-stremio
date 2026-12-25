@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
+import { cacheKey, createCache } from "../core/cache.js";
 import { configuredDebrids } from "../core/config.js";
-import type { Candidate, Config, DebridId, Logger, ResolvedLink, SearchQuery } from "../core/types.js";
+import type { CachedResult, Candidate, Config, DebridId, Logger, ResolvedLink, SearchQuery } from "../core/types.js";
 import { uniqueBy } from "../core/util.js";
 import { allDebridProvider, unlockWebLink } from "./alldebrid.js";
 import { debridLinkProvider, addWebLink } from "./debridlink.js";
@@ -36,6 +38,26 @@ export interface CacheCheckOptions {
   signal?: AbortSignal;
 }
 
+/**
+ * Short-TTL per-account cache of provider cache checks. Repeated searches for the same title hit
+ * provider APIs far less often (RD/TorBox/Debrid-Link rate limits), while positive results live a
+ * little longer than negative ones so newly warmed releases become visible quickly. Scoped by
+ * provider and a hash of the account key; never shared across accounts.
+ */
+const cacheCheckMemo = createCache<boolean>({ max: 50_000, ttlMs: 60_000 });
+const CACHE_CHECK_POSITIVE_TTL_MS = 2 * 60_000;
+const CACHE_CHECK_NEGATIVE_TTL_MS = 45_000;
+
+function cacheCheckMemoKey(providerId: DebridId, key: string, hash: string): string {
+  const account = createHash("sha256").update(key).digest("hex").slice(0, 16);
+  return cacheKey(["cc", providerId, account, hash.toLowerCase()]);
+}
+
+/** Test hook. */
+export function resetCacheCheckMemoForTests(): void {
+  cacheCheckMemo.clear();
+}
+
 export async function checkCachedForCandidates(
   candidates: Candidate[],
   providers: DebridProvider[],
@@ -56,11 +78,28 @@ export async function checkCachedForCandidates(
   const results = await Promise.allSettled(
     eligible.map(async (provider) => {
       const key = config.debrid[provider.id];
-      if (!key) return { id: provider.id, map: new Map() };
-      const signal = ctx.signal
-        ? AbortSignal.any([ctx.signal, AbortSignal.timeout(timeoutMs)])
-        : AbortSignal.timeout(timeoutMs);
-      const map = await provider.checkCached(hashes, { ...ctx, key, signal });
+      if (!key) return { id: provider.id, map: new Map<string, CachedResult>() };
+      const map = new Map<string, CachedResult>();
+      const pending: string[] = [];
+      for (const hash of hashes) {
+        const memo = cacheCheckMemo.get(cacheCheckMemoKey(provider.id, key, hash));
+        if (memo === undefined) pending.push(hash);
+        else map.set(hash, { cached: memo });
+      }
+      if (pending.length) {
+        const signal = ctx.signal
+          ? AbortSignal.any([ctx.signal, AbortSignal.timeout(timeoutMs)])
+          : AbortSignal.timeout(timeoutMs);
+        const fresh = await provider.checkCached(pending, { ...ctx, key, signal });
+        for (const [hash, result] of fresh) {
+          map.set(hash, result);
+          cacheCheckMemo.set(
+            cacheCheckMemoKey(provider.id, key, hash),
+            Boolean(result.cached),
+            result.cached ? CACHE_CHECK_POSITIVE_TTL_MS : CACHE_CHECK_NEGATIVE_TTL_MS,
+          );
+        }
+      }
       return { id: provider.id, map };
     }),
   );

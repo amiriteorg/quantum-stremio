@@ -447,6 +447,17 @@ export function hosterLabel(id: string | undefined): string {
 }
 
 const resolveCache = createCache<HosterResolved | undefined>({ max: 800, ttlMs: 20 * 60_000 });
+/** K2S/TezFiles auth tokens are reusable across links for the same credentials. */
+const keep2shareAuthCache = createCache<{ token: string }>({ max: 64, ttlMs: 30 * 60_000 });
+/** FileJoker browser sessions (xfss cookie) survive longer than one link resolve. */
+const filejokerSessionCache = createCache<{ cookieHeader: string }>({ max: 64, ttlMs: 25 * 60_000 });
+
+/** Test hook: clear per-account hoster caches. */
+export function resetHosterCachesForTests(): void {
+  resolveCache.clear();
+  keep2shareAuthCache.clear();
+  filejokerSessionCache.clear();
+}
 
 function fileIdFrom(url: URL, pattern: RegExp): string | undefined {
   const match = url.pathname.match(pattern);
@@ -506,6 +517,34 @@ async function pixeldrainResolve(url: URL, ctx: HosterResolveContext): Promise<H
   return { url: `https://pixeldrain.com/api/file/${best.id}`, ...(best.name ? { filename: best.name } : {}) };
 }
 
+function keep2shareAccountKey(apiBase: string, credentials: { user?: string; password?: string }): string {
+  return cacheKey(["k2s-auth", apiBase, shortHash(`${credentials.user ?? ""}\0${credentials.password ?? ""}`, 16)]);
+}
+
+async function keep2shareLogin(
+  ctx: HosterResolveContext,
+  apiBase: string,
+  credentials: { user?: string; password?: string },
+  accountKey: string,
+): Promise<string | undefined> {
+  const login = await ctx.http.json<{ status?: string; auth_token?: string }>(apiBase, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({
+      method: "login",
+      params: { username: credentials.user, password: credentials.password },
+    }),
+    timeoutMs: 15_000,
+    signal: ctx.signal,
+  });
+  if (!login.auth_token) {
+    keep2shareAuthCache.delete(accountKey);
+    return undefined;
+  }
+  keep2shareAuthCache.set(accountKey, { token: login.auth_token });
+  return login.auth_token;
+}
+
 async function keep2shareResolve(
   url: URL,
   ctx: HosterResolveContext,
@@ -516,24 +555,28 @@ async function keep2shareResolve(
   if (!credentials?.user || !credentials.password) return undefined;
   const fileId = fileIdFrom(url, /\/file\/([A-Za-z0-9]+)/) ?? fileIdFrom(url, /\/([A-Za-z0-9]{8,})(?:\/|$)/);
   if (!fileId) return undefined;
-  const login = await ctx.http.json<{ status?: string; auth_token?: string }>(apiBase, {
-    method: "POST",
-    headers: { "content-type": "application/json", accept: "application/json" },
-    body: JSON.stringify({ method: "login", params: { username: credentials.user, password: credentials.password } }),
-    timeoutMs: 15_000,
-    signal: ctx.signal,
-  });
-  if (!login.auth_token) return undefined;
-  const link = await ctx.http.json<{ status?: string; link?: string }>(apiBase, {
-    method: "POST",
-    headers: { "content-type": "application/json", accept: "application/json" },
-    body: JSON.stringify({ method: "getLink", params: { file_id: fileId }, auth_token: login.auth_token }),
-    timeoutMs: 15_000,
-    signal: ctx.signal,
-  });
-  if (!link.link) return undefined;
-  ctx.logger?.debug({ hoster: label }, "resolved premium link");
-  return { url: link.link };
+  const accountKey = keep2shareAccountKey(apiBase, credentials);
+  let token =
+    keep2shareAuthCache.get(accountKey)?.token ?? (await keep2shareLogin(ctx, apiBase, credentials, accountKey));
+  for (let attempt = 0; attempt < 2 && token; attempt += 1) {
+    const link = await ctx.http.json<{ status?: string; message?: string; link?: string }>(apiBase, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ method: "getLink", params: { file_id: fileId }, auth_token: token }),
+      timeoutMs: 15_000,
+      signal: ctx.signal,
+    });
+    if (link.link) {
+      ctx.logger?.debug({ hoster: label }, "resolved premium link");
+      return { url: link.link };
+    }
+    // The token may have expired or been invalidated server-side: log in again once and retry.
+    if (attempt === 0) {
+      keep2shareAuthCache.delete(accountKey);
+      token = await keep2shareLogin(ctx, apiBase, credentials, accountKey);
+    }
+  }
+  return undefined;
 }
 
 async function filejokerResolve(url: URL, ctx: HosterResolveContext): Promise<HosterResolved | undefined> {
@@ -854,6 +897,17 @@ export async function filejokerLogin(
  * FileJoker is an XFileSharing host: a normal account login is enough. There is no API key to copy
  * from the account page, which is why most users have only an email and a password.
  */
+type FileJokerAttempt =
+  | { resolved: HosterResolved }
+  | {
+      resolved?: undefined;
+      filePageStatus: number;
+      filePageLength: number;
+      finalLength: number;
+      attempts: number;
+      hasLoginMarker: boolean;
+    };
+
 async function filejokerAccountResolve(
   url: URL,
   ctx: HosterResolveContext,
@@ -862,18 +916,64 @@ async function filejokerAccountResolve(
 ): Promise<HosterResolved | undefined> {
   const pageUrl = url.toString();
   const log = ctx.logger;
+  const sessionKey = cacheKey(["fj-session", shortHash(`${user}\0${password}`, 16)]);
+  const tryWithCookie = async (cookieHeader: string | undefined): Promise<FileJokerAttempt> => {
+    const linkHeaders = (): Record<string, string> => ({
+      referer: "https://filejoker.net/",
+      origin: "https://filejoker.net",
+      ...(cookieHeader ? { cookie: cookieHeader } : {}),
+    });
+    const filePage = await ctx.http.text(pageUrl, {
+      headers: {
+        accept: "text/html,application/xhtml+xml",
+        ...(cookieHeader ? { cookie: cookieHeader } : {}),
+      },
+      timeoutMs: 20_000,
+      signal: ctx.signal,
+      throwOnError: false,
+    });
+    const direct = directDownloadLink(filePage.body, pageUrl);
+    if (direct) return { resolved: { url: direct, headers: linkHeaders() } };
+
+    // Premium accounts skip the countdown, but some still want `download1` first and then
+    // `download2`. Follow up to three of the page's own download forms, each time asking for premium.
+    let html = filePage.body;
+    let attempts = 0;
+    for (let step = 0; step < 3; step += 1) {
+      const form = parseDownloadForm(html, pageUrl, true);
+      if (!form) break;
+      attempts += 1;
+      // Prefer a form that already names download2; otherwise submit download1 on the first pass.
+      const op = step === 0 && form.fields.op === "download1" ? "download1" : "download2";
+      html = await filejokerForm(pageUrl, form.action, { ...form.fields, op, method_premium: "1" }, cookieHeader, ctx);
+      const link = directDownloadLink(html, form.action || pageUrl);
+      if (link) return { resolved: { url: link, headers: linkHeaders() } };
+    }
+    return {
+      filePageStatus: filePage.status,
+      filePageLength: filePage.body.length,
+      finalLength: html.length,
+      attempts,
+      hasLoginMarker: /op["']?\s*[:=]\s*["']?login/i.test(filePage.body),
+    };
+  };
+
+  // Reuse a recent successful login for the same account: logging in for every FileJoker link
+  // invites captchas and adds two extra round-trips per play. Fall back to a fresh login when the
+  // cached session no longer yields a download link.
+  const cachedCookie = filejokerSessionCache.get(sessionKey)?.cookieHeader;
+  if (cachedCookie) {
+    const cached = await tryWithCookie(cachedCookie).catch(() => undefined);
+    if (cached?.resolved) return cached.resolved;
+    filejokerSessionCache.delete(sessionKey);
+  }
+
   const login = await filejokerLogin(
     { http: ctx.http, ...(ctx.signal ? { signal: ctx.signal } : {}) },
     user,
     password,
     pageUrl,
   );
-  const cookieHeader = login.cookieHeader;
-  const linkHeaders = (): Record<string, string> => ({
-    referer: "https://filejoker.net/",
-    origin: "https://filejoker.net",
-    ...(cookieHeader ? { cookie: cookieHeader } : {}),
-  });
   if (login.captcha) {
     log?.warn(
       {
@@ -886,32 +986,10 @@ async function filejokerAccountResolve(
     );
     return undefined;
   }
-  const filePage = await ctx.http.text(pageUrl, {
-    headers: {
-      accept: "text/html,application/xhtml+xml",
-      ...(cookieHeader ? { cookie: cookieHeader } : {}),
-    },
-    timeoutMs: 20_000,
-    signal: ctx.signal,
-    throwOnError: false,
-  });
-  const direct = directDownloadLink(filePage.body, pageUrl);
-  if (direct) return { url: direct, headers: linkHeaders() };
-
-  // Premium accounts skip the countdown, but some still want `download1` first and then
-  // `download2`. Follow up to three of the page's own download forms, each time asking for premium.
-  let html = filePage.body;
-  let attempts = 0;
-  for (let step = 0; step < 3; step++) {
-    const form = parseDownloadForm(html, pageUrl, true);
-    if (!form) break;
-    attempts += 1;
-    // Prefer a form that already names download2; otherwise submit download1 on the first pass.
-    const op = step === 0 && form.fields.op === "download1" ? "download1" : "download2";
-    html = await filejokerForm(pageUrl, form.action, { ...form.fields, op, method_premium: "1" }, cookieHeader, ctx);
-    const link = directDownloadLink(html, form.action || pageUrl);
-    if (link) return { url: link, headers: linkHeaders() };
-  }
+  const cookieHeader = login.cookieHeader;
+  if (login.ok && cookieHeader) filejokerSessionCache.set(sessionKey, { cookieHeader });
+  const fresh = await tryWithCookie(cookieHeader).catch(() => undefined);
+  if (fresh?.resolved) return fresh.resolved;
   log?.warn(
     {
       hoster: "filejoker",
@@ -920,11 +998,11 @@ async function filejokerAccountResolve(
       loginCookie: Boolean(cookieHeader && /xfss=/i.test(cookieHeader)),
       loginRedirect: (login.location ?? "").replace(/^https?:\/\/[^/]+/i, "").slice(0, 80),
       loginCaptcha: login.captcha,
-      filePageStatus: filePage.status,
-      filePageLength: filePage.body.length,
-      hasLoginMarker: /op["']?\s*[:=]\s*["']?login/i.test(filePage.body),
-      downloadForms: attempts,
-      finalLength: html.length,
+      filePageStatus: fresh?.filePageStatus,
+      filePageLength: fresh?.filePageLength,
+      hasLoginMarker: fresh?.hasLoginMarker ?? false,
+      downloadForms: fresh?.attempts ?? 0,
+      finalLength: fresh?.finalLength ?? 0,
     },
     "filejoker resolve found no download link",
   );

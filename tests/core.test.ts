@@ -1006,6 +1006,40 @@ test("every attached provider's cache check covers all candidates, not just the 
   }
 });
 
+test("repeated cache checks are memoized per provider account", async () => {
+  const { checkCachedForCandidates, createDebridProviders, resetCacheCheckMemoForTests } = await import(
+    "../src/debrid/index.js"
+  );
+  resetCacheCheckMemoForTests();
+  let calls = 0;
+  const hash = "9".repeat(40);
+  const http = {
+    json: async (url: string) => {
+      if (url.includes("/torrents/instantAvailability/")) {
+        calls += 1;
+        return { [hash]: { rd: [{ 1: { filename: "Scene.mp4", filesize: 100 } }] } };
+      }
+      return {};
+    },
+  } as never;
+  const logger = { debug() {}, info() {}, warn() {}, error() {} } as never;
+  const config = normalizeConfig({ debrid: { realdebrid: "MEMO-KEY" } });
+  const providers = createDebridProviders(config);
+  const ctx = { http, logger, key: "", baseUrl: "https://qntm.sh" };
+  const first = candidate({ title: "Scene.2024.1080p.mkv", infoHash: hash });
+  await checkCachedForCandidates([first], providers, config, ctx, 3_000);
+  const second = candidate({ title: "Scene.2024.1080p.mkv", infoHash: hash });
+  await checkCachedForCandidates([second], providers, config, ctx, 3_000);
+  assert.equal(calls, 1, "second search reuses the memoized cache answer");
+  assert.deepEqual(first.cachedBy, ["realdebrid"]);
+  assert.deepEqual(second.cachedBy, ["realdebrid"]);
+
+  const otherConfig = normalizeConfig({ debrid: { realdebrid: "OTHER-MEMO-KEY" } });
+  const third = candidate({ title: "Scene.2024.1080p.mkv", infoHash: hash });
+  await checkCachedForCandidates([third], createDebridProviders(otherConfig), otherConfig, ctx, 3_000);
+  assert.equal(calls, 2, "another account is never served from someone else's cache");
+});
+
 test("resolving a torrent asks the attached providers' cache first and tries a cached one first", async () => {
   const { resolveCandidate } = await import("../src/pipeline/resolve.js");
   const logger = { debug() {}, info() {}, warn() {}, error() {} } as never;

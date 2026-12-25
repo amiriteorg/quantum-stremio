@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setImageHostResolverForTests } from "../src/core/images.js";
-import { test } from "node:test";
+import { beforeEach, test } from "node:test";
 import type { HttpClient, HttpOptions } from "../src/core/http.js";
 import { createLogger } from "../src/core/logger.js";
 import { normalizeConfig } from "../src/core/config.js";
@@ -12,6 +12,7 @@ import {
   hosterUnlockers,
   extractHosterLinks,
   resolveHoster,
+  resetHosterCachesForTests,
 } from "../src/sources/hosters/index.js";
 import { refreshDebridHosts, resetDebridHosts } from "../src/sources/hosters/debrid-hosts.js";
 import { unrestrictWithDebrid } from "../src/debrid/index.js";
@@ -31,6 +32,10 @@ import {
 import type { SourceContext } from "../src/sources/types.js";
 
 const logger = createLogger({ module: "test" });
+
+beforeEach(() => {
+  resetHosterCachesForTests();
+});
 
 // Image fetches never touch real DNS in tests: every host resolves to a public documentation address.
 setImageHostResolverForTests(async () => ["203.0.113.10"]);
@@ -419,6 +424,94 @@ test("a failed hoster resolve is not cached", async () => {
   const first = calls;
   assert.equal(await resolveHoster(page, { http, config, logger }), undefined);
   assert.ok(calls > first, "the second attempt runs again instead of replaying the cached failure");
+});
+
+test("K2S/TezFiles reuse account auth tokens and retry once after expiry", async () => {
+  resetHosterCachesForTests();
+  let logins = 0;
+  let getLinks = 0;
+  const http = {
+    json: async (url: string, opts?: { body?: string }) => {
+      if (url !== "https://keep2share.cc/api/v2") return {};
+      const body = JSON.parse(String(opts?.body ?? "{}")) as {
+        method?: string;
+        auth_token?: string;
+        params?: { file_id?: string };
+      };
+      if (body.method === "login") {
+        logins += 1;
+        return { status: "success", auth_token: `tok-${logins}` };
+      }
+      if (body.method === "getLink") {
+        getLinks += 1;
+        if (body.auth_token === "tok-1" && body.params?.file_id === "expiredfile") {
+          return { status: "error", message: "Authorization failed" };
+        }
+        return { status: "success", link: `https://cdn.k2s.example/${body.params?.file_id}?token=${body.auth_token}` };
+      }
+      return {};
+    },
+  } as unknown as HttpClient;
+  const config = normalizeConfig({ files: { hosters: { keep2share: { user: "k2s-user", password: "pw" } } } });
+  const first = await resolveHoster("https://keep2share.cc/file/firstfile/One.mp4", { http, config, logger });
+  const second = await resolveHoster("https://keep2share.cc/file/secondfile/Two.mp4", { http, config, logger });
+  assert.equal(first?.url, "https://cdn.k2s.example/firstfile?token=tok-1");
+  assert.equal(second?.url, "https://cdn.k2s.example/secondfile?token=tok-1");
+  assert.equal(logins, 1, "the second link reuses the cached login token");
+  assert.equal(getLinks, 2);
+
+  const expired = await resolveHoster("https://keep2share.cc/file/expiredfile/Three.mp4", { http, config, logger });
+  assert.equal(expired?.url, "https://cdn.k2s.example/expiredfile?token=tok-2");
+  assert.equal(logins, 2, "an expired token triggers exactly one fresh login");
+  assert.equal(getLinks, 4);
+});
+
+test("FileJoker reuses a successful login session across file links", async () => {
+  resetHosterCachesForTests();
+  let loginGets = 0;
+  let loginPosts = 0;
+  let pageFetches = 0;
+  const http = {
+    json: async () => ({}),
+    text: async (url: string) => {
+      pageFetches += 1;
+      const leaf = url.includes("firstfile") ? "first" : "second";
+      return {
+        status: 200,
+        headers: new Headers(),
+        body: `<html><body><a href="https://s1.filejoker.net/${leaf}/Scene.mp4" id="downloadbtn">Download</a></body></html>`,
+        url,
+      };
+    },
+    buffer: async () => ({ data: Buffer.from(""), headers: new Headers(), status: 200 }),
+    raw: async (url: string, opts?: { method?: string }) => {
+      if (url.endsWith("/login")) {
+        if ((opts?.method ?? "GET").toUpperCase() === "POST") {
+          loginPosts += 1;
+          return new Response('<div data-status="ok"></div>', {
+            status: 200,
+            headers: { "set-cookie": "xfss=session123; path=/" },
+          });
+        }
+        loginGets += 1;
+        return new Response(
+          '<form action="/login" method="post"><input name="op" value="login"><input name="email"><input name="password"></form>',
+          { status: 200 },
+        );
+      }
+      return new Response("", { status: 200 });
+    },
+  } as unknown as HttpClient;
+  const config = normalizeConfig({
+    files: { hosters: { filejoker: { user: "fj-user@example.com", password: "pw" } } },
+  });
+  const first = await resolveHoster("https://filejoker.net/firstfile/One.mp4", { http, config, logger });
+  const second = await resolveHoster("https://filejoker.net/secondfile/Two.mp4", { http, config, logger });
+  assert.equal(first?.url, "https://s1.filejoker.net/first/Scene.mp4");
+  assert.equal(second?.url, "https://s1.filejoker.net/second/Scene.mp4");
+  assert.equal(loginGets, 1, "login page fetched once");
+  assert.equal(loginPosts, 1, "login POST sent once");
+  assert.equal(pageFetches, 2);
 });
 
 test("file index normalises, merges and searches FileJoker links", () => {
