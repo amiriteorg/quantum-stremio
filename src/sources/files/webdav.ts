@@ -5,6 +5,7 @@ import type { Candidate, Config, WebdavConfig } from "../../core/types.js";
 import type { Source, SourceContext } from "../types.js";
 import { isArchive } from "./index-source.js";
 import { searchFileIndex, type FileIndexEntry } from "./index-store.js";
+import { queryTitles } from "../torrent/common.js";
 
 /**
  * Videos on the visitor's own Nextcloud (or any WebDAV drive). Listings are live and per-user:
@@ -187,9 +188,19 @@ export function createWebdavSource(webdav: WebdavConfig): Source {
         source: label,
         addedAt: file.addedAt,
       }));
-      const matched = searchFileIndex(entries, query.title, { limit, minCoverage: 0.6 });
+      const matchedEntries: FileIndexEntry[] = [];
+      const seenUrls = new Set<string>();
+      for (const title of queryTitles(query, 4)) {
+        for (const entry of searchFileIndex(entries, title, { limit, minCoverage: 0.6 })) {
+          if (seenUrls.has(entry.url)) continue;
+          seenUrls.add(entry.url);
+          matchedEntries.push(entry);
+          if (matchedEntries.length >= limit) break;
+        }
+        if (matchedEntries.length >= limit) break;
+      }
       const candidates: Candidate[] = [];
-      for (const entry of matched) {
+      for (const entry of matchedEntries) {
         const file = byUrl.get(entry.url);
         if (!file) continue;
         const candidate = webdavCandidate(file, label);

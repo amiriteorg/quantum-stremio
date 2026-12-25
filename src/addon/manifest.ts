@@ -320,6 +320,10 @@ export function buildManifest(
   const logo = `${baseUrl}/assets/icon-256.png`;
   const adult = adultEnabled(config);
   const files = fileCatalogsEnabled(config);
+  // Other adult addons use catalog types like `Porn` (TPB Porn) instead of `movie`; accept those
+  // too when adult catalogs are opted in so sources are asked for items opened from their rows.
+  const adultTypes = adult ? ["Porn", "porn", "adult", "Adult", "xxx"] : [];
+  const mediaTypes = ["movie", "series", ...adultTypes];
   const catalogs: Manifest["catalogs"] = [
     {
       type: "movie",
@@ -522,21 +526,22 @@ export function buildManifest(
       "Relevance-ranked, deduplicated, cached-first.",
     logo,
     background: `${baseUrl}/assets/background.svg`,
-    types: ["movie", "series"],
+    types: mediaTypes,
     resources: [
       {
         name: "catalog",
         types: ["movie", "series"],
       },
       {
+        // Metadata for items opened from other addons' catalogs too (TMDB/Tarboosh/custom ids).
         name: "meta",
-        types: ["movie", "series"],
-        idPrefixes: ["tt", "anilist:", "quantum:"],
+        types: mediaTypes,
       },
       {
+        // Stream requests can carry another addon's catalog id; handleStream resolves it to a
+        // title/IMDb/TMDB id before searching, so every installed catalog can use Quantum sources.
         name: "stream",
-        types: ["movie", "series"],
-        idPrefixes: ["tt", "anilist:", "quantum:"],
+        types: mediaTypes,
       },
       ...(config.subtitles === false
         ? []
@@ -549,7 +554,6 @@ export function buildManifest(
           ]),
     ],
     catalogs,
-    idPrefixes: ["tt", "anilist:", "quantum:"],
     behaviorHints: {
       // Stremio opens <addon base>/configure, i.e. /<cfg>/configure, which reloads these settings.
       configurable: true,

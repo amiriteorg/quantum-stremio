@@ -243,7 +243,7 @@ export function landingPage(config: Config, baseUrl: string, opts: { indexed?: n
   <div class="section-head"><div><span class="eyebrow">Why Quantum</span><h2 id="features-h">One search, every service</h2></div></div>
   <div class="grid-3">
     ${feature("layers", "Every indexer at once", "The Pirate Bay, Knaben, YTS, EZTV, Torrents-CSV, Nyaa and the Internet Archive, plus any Newznab, Torznab or Prowlarr indexer — queried in parallel and ranked together.")}
-    ${feature("server", "Torrents and Usenet", "NZBs resolve through TorBox or Offcloud, so Usenet releases sit next to torrents in the same stream list.")}
+    ${feature("server", "Torrents and Usenet", "NZBs resolve through your Easynews account when configured, or TorBox/Offcloud, so Usenet releases sit next to torrents in the same stream list.")}
     ${feature("sparkles", "Anime, properly", "AniList metadata, episode lists and seasonal catalogs, paired with Nyaa releases as new episodes air.")}
     ${feature("zap", "Cached first", "Cache checks are batched across Real-Debrid, TorBox, AllDebrid, Debrid-Link, Premiumize and Offcloud. Uncached releases only start when you press play.")}
     ${feature("folder", "File hosts, opt-in", "Rapidgator, Nitroflare, FileJoker, K2S, DDownload, 1fichier, GoFile and more, from a public, searchable index. Premium hosts open through your own debrid account.")}
@@ -385,6 +385,7 @@ ${
     <a href="#sources">Sources</a>
     <a href="#usenet">Indexers <span class="badge" data-count="indexers" hidden></span></a>
     <a href="#results">Results</a>
+    <a href="#appearance">Stream formatting</a>
     <a href="#catalogs">Catalogs</a>
     <a href="#files">File hosts</a>
     <a href="#adult">Adult</a>
@@ -441,10 +442,23 @@ ${
         ${toggle("subtitlesEnabled", "Subtitles", "OpenSubtitles v3 inside Stremio", true)}
         ${toggle("indexStreams", "File-host releases", "Rapidgator, Nitroflare and more from the public index, unlocked by your debrid account", true)}
       </div>
+      <h3 class="subhead">ArabP2P</h3>
+      <p class="hint">Search this private tracker with your own account. The login stays on the server and each result is fetched as a normal torrent file for your debrid or P2P client.</p>
+      <div class="fields-2">
+        ${field("arabp2pUser", "ArabP2P username", input("arabp2pUser", 'autocomplete="off" spellcheck="false"'))}
+        ${field("arabp2pPass", "ArabP2P password", secret("arabp2pPass"))}
+      </div>
+      <h3 class="subhead">Metadata search</h3>
+      <p class="hint">Optional API keys make Arabic searches faster: TMDB is used first for movies, TheTVDB for series (better English titles), with elCinema/local lookup as fallback.</p>
+      <div class="fields-2">
+        ${field("tmdbKey", "TMDB API key", secret("tmdbKey", "Optional TMDB v3 API key"), "Free key from themoviedb.org → Settings → API.")}
+        ${field("tvdbKey", "TheTVDB API key", secret("tvdbKey", "Optional TheTVDB v4 API key"), "Used first for series titles; free key from thetvdb.com.")}
+        ${field("tvdbPin", "TheTVDB subscriber PIN", secret("tvdbPin", "Optional PIN"), "Only when your TVDB key requires a subscriber PIN.")}
+      </div>
     </section>
 
     <section class="glass config-section" id="usenet" aria-labelledby="usenet-h">
-      <header><div><h2 id="usenet-h">Indexers</h2><p>Your own Newznab (Usenet), Torznab (Jackett) and Prowlarr indexers, or an Easynews account. Newznab playback needs TorBox or Offcloud.</p></div></header>
+      <header><div><h2 id="usenet-h">Indexers</h2><p>Your own Newznab (Usenet), Torznab (Jackett) and Prowlarr indexers, or an Easynews account. Newznab playback uses Easynews when configured, otherwise TorBox or Offcloud.</p></div></header>
       <h3 class="subhead">Newznab</h3>
       <div class="rows" id="newznab" data-kind="indexer" data-empty="No Newznab indexers"></div>
       <button class="btn small secondary row-add" type="button" data-add="newznab">${icon("plus")}Add Newznab indexer</button>
@@ -497,9 +511,9 @@ ${
       ${toggle("exclude3d", "Exclude 3D rips", "SBS/HSBS releases need a 3D display; most players show them as a split image", true)}
       ${toggle("excludeHdr", "Exclude HDR / Dolby Vision", "Some TVs and players wash out or refuse HDR10/Dolby Vision files")}
       ${toggle("requireCached", "Only show cached results", "Hide anything your debrid service hasn't cached yet")}
-      ${toggle("autoCache", "Cache ahead in the background", "Hands the best uncached releases to every configured debrid account after a search, so the next one finds them cached", true)}
+      ${toggle("autoCache", "Cache ahead in the background", "Opt-in: hands the best uncached releases to every configured debrid account after a search, so the next one finds them cached")}
       ${toggle("downloads", "Add a download stream per result", "Handy for saving files on desktop", true)}
-      ${toggle("prefetchNext", "Get the next episode ready", "When an episode starts, your debrid service starts fetching the next one so it plays instantly", true)}
+      ${toggle("prefetchNext", "Get the next episode ready", "Opt-in: when an episode starts, your debrid service starts fetching the next one so it plays instantly")}
       <details class="more"><summary>Advanced</summary>
         <div class="fields-3 mt">
           ${field("maxPerSource", "Candidates per source", input("maxPerSource", 'type="number" inputmode="numeric" min="0" max="1000"'), "0 = unlimited (sources paginate up to 500 each)")}
@@ -513,6 +527,15 @@ ${
           ${field("autoCacheLimit", "Releases cached ahead", input("autoCacheLimit", 'type="number" inputmode="numeric" min="0" max="20" placeholder="4"'), "Per search, added to every debrid account that supports torrents. Runs in the background with your own account; nothing is stored on the Quantum server. 0 turns it off")}
         </div>
       </details>
+    </section>
+
+    <section class="glass config-section" id="appearance" aria-labelledby="appearance-h">
+      <header><div><h2 id="appearance-h">Stream formatting</h2><p>AIOStreams-style templates for the name and description shown in Stremio and Nuvio. Leave both blank for the built-in English layout.</p></div></header>
+      <p class="hint">Variables include <code>{stream.resolution}</code>, <code>{stream.quality}</code>, <code>{stream.visualTags}</code>, <code>{stream.audioTags}</code>, <code>{stream.platform}</code>, <code>{stream.size}</code>, <code>{stream.seeders}</code>, <code>{stream.indexer}</code>, <code>{service.shortName}</code>, <code>{addon.name}</code>. Chain modifiers with <code>::</code> (e.g. <code>::replace('2160p','4K')</code>), choose branches with <code>[true||false]</code>, and wrap optional parts in <code>{? ... ?}</code>.</p>
+      <div class="fields-2">
+        ${field("streamNameTemplate", "Name template", `<textarea id="streamNameTemplate" class="template-editor" spellcheck="false" rows="5" placeholder="Built-in English AIOStreams-style template"></textarea>`, "Rendered as the bold source name.")}
+        ${field("streamDescriptionTemplate", "Description template", `<textarea id="streamDescriptionTemplate" class="template-editor" spellcheck="false" rows="8" placeholder="Built-in English AIOStreams-style template"></textarea>`, "Rendered as the multi-line source description.")}
+      </div>
     </section>
 
     <section class="glass config-section" id="catalogs" aria-labelledby="catalogs-h">

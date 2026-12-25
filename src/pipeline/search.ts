@@ -1,3 +1,4 @@
+import { containsArabic } from "../core/arabic.js";
 import { resolveFilters, UNBOUNDED_SOURCE_LIMIT } from "../core/config.js";
 import { rankCandidates } from "../core/scoring.js";
 import type { HttpClient } from "../core/http.js";
@@ -60,6 +61,42 @@ interface SourceCall {
   query: SearchQuery;
 }
 
+/** Public torrent indexes are best-effort; don't let a slow/blocked site hold the response. */
+const PUBLIC_SOURCE_IDS = new Set(["apibay", "knaben", "bitsearch", "yts", "eztv", "torrentscsv", "nyaa", "archive"]);
+export const PUBLIC_SOURCE_BUDGET_MS = 2_500;
+export const SOURCE_BUDGET_MS = 7_500;
+export const EASYNEWS_BUDGET_MS = 5_000;
+export const ARABIC_SOURCE_BUDGET_MS = 10_000;
+export const ARABIC_EASYNEWS_BUDGET_MS = 9_000;
+
+export function sourceBudgetMs(sourceId: string, arabicFocus = false): number {
+  if (sourceId === "easynews") return arabicFocus ? ARABIC_EASYNEWS_BUDGET_MS : EASYNEWS_BUDGET_MS;
+  if (arabicFocus && (sourceId === "arabp2p" || sourceId.startsWith("newznab:"))) {
+    return ARABIC_SOURCE_BUDGET_MS;
+  }
+  return PUBLIC_SOURCE_IDS.has(sourceId) || sourceId.startsWith("torznab:")
+    ? PUBLIC_SOURCE_BUDGET_MS
+    : SOURCE_BUDGET_MS;
+}
+
+/** Race a source against its budget and abort its HTTP requests when the budget runs out. */
+export async function withSourceBudget<T>(task: Promise<T>, controller: AbortController, budgetMs: number): Promise<T> {
+  let rejectDeadline: ((reason: Error) => void) | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    rejectDeadline = reject;
+  });
+  const timer = setTimeout(() => {
+    controller.abort();
+    rejectDeadline?.(new Error("source search timed out"));
+  }, budgetMs);
+  timer.unref?.();
+  try {
+    return await Promise.race([task, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function sourceCalls(sources: ReturnType<typeof buildSources>, query: SearchQuery, opts: CollectOptions): SourceCall[] {
   const calls: SourceCall[] = [];
   const movieQuery: SearchQuery = { ...query, type: "movie" };
@@ -99,24 +136,25 @@ export async function collectCandidates(
   // Adult queries also search the tube sites (yt-dlp) — in parallel with the other sources, behind
   // a hard deadline: the fan-out can run a minute cold, and a stream request must answer within the
   // search budget. Whatever finishes late still lands in the provider's 8-minute search cache.
-  const tubeScenes: Promise<AdultScene[]> = query.adult
-    ? (async () => {
-        const web = buildAdultProviders(config).find((provider) => provider.id === "web");
-        if (!web) return [];
-        try {
-          return await Promise.race([
-            web.search(query.title, sourceCtx, 12).catch((error) => {
-              ctx.logger.debug({ err: String(error) }, "adult web search failed");
-              return [] as AdultScene[];
-            }),
-            sleep(10_000).then(() => [] as AdultScene[]),
-          ]);
-        } catch (error) {
-          ctx.logger.debug({ err: String(error) }, "adult web search failed");
-          return [];
-        }
-      })()
-    : Promise.resolve([]);
+  const tubeScenes: Promise<AdultScene[]> =
+    query.adult === true
+      ? (async () => {
+          const web = buildAdultProviders(config).find((provider) => provider.id === "web");
+          if (!web) return [];
+          try {
+            return await Promise.race([
+              web.search(query.title, sourceCtx, 12).catch((error) => {
+                ctx.logger.debug({ err: String(error) }, "adult web search failed");
+                return [] as AdultScene[];
+              }),
+              sleep(10_000).then(() => [] as AdultScene[]),
+            ]);
+          } catch (error) {
+            ctx.logger.debug({ err: String(error) }, "adult web search failed");
+            return [];
+          }
+        })()
+      : Promise.resolve([]);
   // The visitor's own debrid libraries (opt-in via `library: true`) join the search as already
   // cached releases, so content they already downloaded can play without waiting on a download.
   const library: Promise<Candidate[]> =
@@ -131,11 +169,22 @@ export async function collectCandidates(
           return [] as Candidate[];
         })
       : Promise.resolve([]);
+  const arabicFocus =
+    query.arabicAudio === true ||
+    containsArabic(query.title) ||
+    (query.altTitles ?? []).some((title) => containsArabic(title));
   const settled = await Promise.allSettled(
     calls.map(async ({ source, query: sourceQuery }) => {
       const started = performance.now();
+      const controller = new AbortController();
+      const signal = ctx.signal ? AbortSignal.any([ctx.signal, controller.signal]) : controller.signal;
+      const callCtx: SourceContext = { ...sourceCtx, signal };
       try {
-        const found = await source.search(sourceQuery, sourceCtx, perSourceLimit);
+        const found = await withSourceBudget(
+          source.search(sourceQuery, callCtx, perSourceLimit),
+          controller,
+          sourceBudgetMs(source.id, arabicFocus),
+        );
         recordSource(source.id, performance.now() - started, true);
         return found;
       } catch (error) {

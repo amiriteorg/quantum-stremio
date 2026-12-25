@@ -170,6 +170,19 @@ test("torrent sources keep mainstream titles with ambiguous words out of the adu
   assert.ok(rows.every((row) => row.adult !== true));
 });
 
+test("slow sources are bounded by the search deadline", async () => {
+  const { sourceBudgetMs, withSourceBudget } = await import("../src/pipeline/search.js");
+  assert.equal(sourceBudgetMs("apibay"), 2_500);
+  assert.equal(sourceBudgetMs("knaben"), 2_500);
+  assert.equal(sourceBudgetMs("newznab:nzbatlas"), 7_500);
+  assert.equal(sourceBudgetMs("easynews"), 5_000);
+  const controller = new AbortController();
+  const started = Date.now();
+  await assert.rejects(withSourceBudget(new Promise(() => {}), controller, 30), /timed out/);
+  assert.equal(controller.signal.aborted, true);
+  assert.ok(Date.now() - started < 1_000, "the deadline resolves promptly");
+});
+
 test("pipeline ranks apibay results without a debrid account", async () => {
   const http = fakeHttp((url) => {
     if (url.includes("apibay.org")) {
@@ -340,6 +353,585 @@ test("Easynews searches with Basic auth, skips samples and passworded posts, and
       baseUrl: "http://x",
     }),
   );
+});
+
+test("Easynews caches identical searches per client", async () => {
+  const { easynewsSource } = await import("../src/sources/easynews.js");
+  let calls = 0;
+  const http = fakeHttp((url) => {
+    if (!url.startsWith("https://members.easynews.com/")) return {};
+    calls += 1;
+    return {
+      json: {
+        downURL: "https://members.easynews.com/dl",
+        dlFarm: "auto",
+        dlPort: 443,
+        data: [
+          {
+            "0": "cached-cairo",
+            "4": "5.0 GB",
+            "10": "Cairo.Station.1958.1080p.WEB-DL",
+            "11": ".mkv",
+            "14": "1h:17m:00s",
+            type: "VIDEO",
+          },
+        ],
+      },
+    };
+  });
+  const config = normalizeConfig({ easynews: { username: "me", password: "secret" } });
+  const query = { type: "movie" as const, title: "Cairo Station", year: 1958 };
+  const first = await easynewsSource.search(query, ctx(http, config), 10);
+  assert.equal(first.length, 1);
+  const afterFirst = calls;
+  const second = await easynewsSource.search(query, ctx(http, config), 10);
+  assert.equal(calls, afterFirst, "repeat searches use the cached Easynews result");
+  assert.equal(second.length, 1);
+});
+
+test("NZB Atlas releases resolve through Easynews when TorBox cannot fetch Usenet", async () => {
+  const { resolveCandidate } = await import("../src/pipeline/resolve.js");
+  const title = "Cairo.Station.1958.1080p.AMZN.WEB-DL.DDP2.0.H.264-TEPES.mkv";
+  const nzb = {
+    key: "nzb:cairo",
+    title,
+    parsed: parseReleaseName(title),
+    protocol: "nzb" as const,
+    sourceId: "newznab",
+    sourceLabel: "NZB/nzbatlas",
+    nzbUrl: "https://nzbatlas.com/getnzb/example.nzb",
+    size: 5_700_000_000,
+  };
+  const terms: string[] = [];
+  const http = fakeHttp((url) => {
+    if (url.startsWith("https://members.easynews.com/")) {
+      terms.push(new URL(url).searchParams.get("gps") ?? "");
+      return {
+        json: {
+          downURL: "https://members.easynews.com/dl",
+          dlFarm: "auto",
+          dlPort: 443,
+          data: [
+            {
+              "0": "h-power",
+              "4": "3.0 GB",
+              "10": "Cairo.Station.1958.1080p.CRiT.WEB-DL.AAC2.0.H.264-POWER",
+              "11": ".mkv",
+              "14": "1h:17m:00s",
+              type: "VIDEO",
+            },
+            {
+              "0": "h-tapes",
+              "4": "5.3 GB",
+              "10": "Cairo.Station.1958.1080p.AMZN.WEB-DL.DDP2.0.H.264-TEPES",
+              "11": ".mkv",
+              "14": "1h:17m:00s",
+              type: "VIDEO",
+            },
+          ],
+        },
+      };
+    }
+    if (url.includes("api.torbox.app")) throw new Error("TorBox should not be called when Easynews has the release");
+    return {};
+  });
+  const config = normalizeConfig({
+    easynews: { username: "me", password: "secret" },
+    debrid: { torbox: "TB-NORMAL" },
+  });
+  const query = { type: "movie" as const, title: "Cairo Station", year: 1958 };
+  const resolved = await resolveCandidate(config, nzb as never, query, {
+    http,
+    logger,
+    baseUrl: "http://x",
+  });
+  assert.equal(terms[0], "Cairo Station 1958");
+  assert.equal(
+    resolved.url,
+    "https://members.easynews.com/dl/auto/443/h-tapes.mkv/Cairo.Station.1958.1080p.AMZN.WEB-DL.DDP2.0.H.264-TEPES.mkv",
+    "the matching Easynews release is preferred over a smaller different encode",
+  );
+  assert.equal(
+    resolved.headers?.authorization,
+    `Basic ${Buffer.from("me:secret").toString("base64")}`,
+    "Easynews auth is attached server-side for the proxy",
+  );
+});
+
+test("NZB Atlas releases resolve through Easynews by their own release title when catalogue titles differ", async () => {
+  const { resolveCandidate } = await import("../src/pipeline/resolve.js");
+  const title = "El.Feel.El.Azraq.2019.1080p.WEB-DL";
+  const nzb = {
+    key: "nzb:feel",
+    title,
+    parsed: parseReleaseName(title),
+    protocol: "nzb" as const,
+    sourceId: "newznab",
+    sourceLabel: "NZB/nzbatlas",
+    nzbUrl: "https://nzbatlas.com/getnzb/feel.nzb",
+    size: 2_000_000_000,
+  };
+  const terms: string[] = [];
+  const http = fakeHttp((url) => {
+    if (url.startsWith("https://members.easynews.com/")) {
+      const query = new URL(url).searchParams.get("gps") ?? "";
+      terms.push(query);
+      if (!query.includes("El Feel El Azraq")) return { json: { data: [] } };
+      return {
+        json: {
+          downURL: "https://members.easynews.com/dl",
+          dlFarm: "auto",
+          dlPort: 443,
+          data: [
+            {
+              "0": "h-feel",
+              "4": "1.8 GB",
+              "10": "El.Feel.El.Azraq.2019.1080p.WEB-DL",
+              "11": ".mkv",
+              "14": "1h:45m:00s",
+              type: "VIDEO",
+            },
+          ],
+        },
+      };
+    }
+    if (url.includes("api.torbox.app")) throw new Error("TorBox should not be called when Easynews has the release");
+    return {};
+  });
+  const config = normalizeConfig({
+    easynews: { username: "me", password: "secret" },
+    debrid: { torbox: "TB-ESSENTIAL" },
+  });
+  const resolved = await resolveCandidate(
+    config,
+    nzb as never,
+    { type: "movie", title: "The Blue Elephant", year: 2019 },
+    { http, logger, baseUrl: "http://x" },
+  );
+  assert.ok(
+    terms.some((term) => term.includes("El Feel El Azraq")),
+    JSON.stringify(terms),
+  );
+  assert.match(resolved.url, /members\.easynews\.com\/dl\/auto\/443\/h-feel\.mkv\/El\.Feel\.El\.Azraq\.2019/);
+});
+
+test("NZB Atlas movies fall back to a bare Easynews title when the release year differs", async () => {
+  const { resolveCandidate } = await import("../src/pipeline/resolve.js");
+  const title = "El.Feel.El.Azraq.2020.1080p.WEB-DL";
+  const nzb = {
+    key: "nzb:feel-bare",
+    title,
+    parsed: parseReleaseName(title),
+    protocol: "nzb" as const,
+    sourceId: "newznab",
+    sourceLabel: "NZB/nzbatlas",
+    nzbUrl: "https://nzbatlas.com/getnzb/feel-bare.nzb",
+    size: 2_000_000_000,
+  };
+  const terms: string[] = [];
+  const http = fakeHttp((url) => {
+    if (url.startsWith("https://members.easynews.com/")) {
+      const query = new URL(url).searchParams.get("gps") ?? "";
+      terms.push(query);
+      if (query !== "El Feel El Azraq" && query !== "El Feel El Azraq 2019") return { json: { data: [] } };
+      return {
+        json: {
+          downURL: "https://members.easynews.com/dl",
+          dlFarm: "auto",
+          dlPort: 443,
+          data: [
+            {
+              "0": "h-feel-bare",
+              "4": "1.8 GB",
+              "10": "El.Feel.El.Azraq.2019.1080p.WEB-DL",
+              "11": ".mkv",
+              "14": "1h:45m:00s",
+              type: "VIDEO",
+            },
+          ],
+        },
+      };
+    }
+    if (url.includes("api.torbox.app")) throw new Error("TorBox should not be called when Easynews has the release");
+    return {};
+  });
+  const config = normalizeConfig({
+    easynews: { username: "me", password: "secret" },
+    debrid: { torbox: "TB-ESSENTIAL" },
+  });
+  const resolved = await resolveCandidate(
+    config,
+    nzb as never,
+    { type: "movie", title: "The Blue Elephant", year: 2019, altTitles: ["El Feel El Azraq"] },
+    { http, logger, baseUrl: "http://x" },
+  );
+  assert.ok(terms.includes("El Feel El Azraq"), `bare title fallback is attempted: ${JSON.stringify(terms)}`);
+  assert.match(resolved.url, /members\.easynews\.com\/dl\/auto\/443\/h-feel-bare\.mkv/);
+});
+
+test("NZB Atlas releases fall back to Easynews NNTP when the web index has no copy", async () => {
+  const { resolveCandidate } = await import("../src/pipeline/resolve.js");
+  const { openEasynewsNntpToken } = await import("../src/sources/easynews-nntp.js");
+  const title = "Tale.Nazel.El.Hob.Elli.Kan.S01E03.1080p.SHAHID.WEB-DL.MULTI.AAC2.0.H.264-POWER.mkv";
+  const nzb = {
+    key: "nzb:talea",
+    title,
+    parsed: parseReleaseName(title),
+    protocol: "nzb" as const,
+    sourceId: "newznab",
+    sourceLabel: "NZB/nzbatlas",
+    nzbUrl: "https://nzbatlas.com/getnzb/9f14452186057863625fed045dcc47cd.nzb&i=8035",
+    size: 1_400_000_000,
+  };
+  const http = fakeHttp((url) => {
+    if (url.startsWith("https://members.easynews.com/")) return { json: { data: [] } };
+    if (url.includes("api.torbox.app"))
+      throw new Error("TorBox should not be called when Easynews NNTP is the fallback");
+    return {};
+  });
+  const config = normalizeConfig({
+    easynews: { username: "me", password: "secret" },
+    debrid: { torbox: "TB-ESSENTIAL" },
+  });
+  const resolved = await resolveCandidate(
+    config,
+    nzb as never,
+    { type: "series", title: "Up and Down", season: 1, episode: 3 },
+    { http, logger, baseUrl: "https://qntm.sh" },
+  );
+  assert.match(resolved.url, /^https:\/\/qntm\.sh\/n\//);
+  const token = resolved.url.slice("https://qntm.sh/n/".length);
+  const payload = openEasynewsNntpToken(token);
+  assert.equal(payload.p, "en");
+  assert.equal(payload.k.nzbUrl, nzb.nzbUrl);
+  assert.equal(payload.q.episode, 3);
+});
+
+test("NZB Atlas releases missing by exact name still fall back to the closest Easynews episode", async () => {
+  const { resolveCandidate } = await import("../src/pipeline/resolve.js");
+  const title = "Al.Hayba.S01E01.1080p.NF.WEB-DL.DDP2.0.x264-KAiZEN.1832718548.mkv";
+  const nzb = {
+    key: "nzb:alhayba",
+    title,
+    parsed: parseReleaseName(title),
+    protocol: "nzb" as const,
+    sourceId: "newznab",
+    sourceLabel: "NZB/nzbatlas",
+    nzbUrl: "https://nzbatlas.com/getnzb/alhayba.nzb",
+    size: 2_020_000_000,
+  };
+  const terms: string[] = [];
+  const http = fakeHttp((url) => {
+    if (url.startsWith("https://members.easynews.com/")) {
+      terms.push(new URL(url).searchParams.get("gps") ?? "");
+      return {
+        json: {
+          downURL: "https://members.easynews.com/dl",
+          dlFarm: "auto",
+          dlPort: 443,
+          data: [
+            {
+              "0": "h-hayba",
+              "4": "1.1 GB",
+              "10": "Al.Hayba.S01E01.1080p.NF.WEB-DL.DD+2.0.x264-cfandora",
+              "11": ".mkv",
+              "14": "45m:00s",
+              type: "VIDEO",
+            },
+          ],
+        },
+      };
+    }
+    if (url.includes("api.torbox.app")) throw new Error("TorBox should not be called when Easynews has the episode");
+    return {};
+  });
+  const config = normalizeConfig({
+    easynews: { username: "me", password: "secret" },
+    debrid: { torbox: "TB-NORMAL" },
+  });
+  const query = {
+    type: "series" as const,
+    title: "Al Hayba",
+    year: 2017,
+    season: 1,
+    episode: 1,
+    altTitles: ["The Prestige", "الهيبة"],
+    includeAdult: true,
+    arabicAudio: true,
+  };
+  const resolved = await resolveCandidate(config, nzb as never, query, {
+    http,
+    logger,
+    baseUrl: "http://x",
+  });
+  assert.ok(terms.length > 0, JSON.stringify(terms));
+  assert.match(
+    resolved.url,
+    /members\.easynews\.com\/dl\/auto\/443\/h-hayba\.mkv\/Al\.Hayba\.S01E01/,
+    `Easynews fallback URL: ${resolved.url}; terms: ${JSON.stringify(terms)}`,
+  );
+  assert.ok(resolved.headers?.authorization, "Easynews auth stays server-side");
+});
+
+test("NZB stream and download cards carry the Usenet badge instead of TB/RD", async () => {
+  const { handleStream } = await import("../src/addon/stream.js");
+  const http = fakeHttp((url) => {
+    if (url.includes("v3-cinemeta.strem.io/meta/movie/tt0051390.json")) {
+      return {
+        json: {
+          meta: { id: "tt0051390", type: "movie", name: "Cairo Station", year: "1958", runtime: "1h 17min" },
+        },
+      };
+    }
+    if (url.startsWith("https://nzbatlas.com/api")) {
+      return {
+        text: `<?xml version="1.0"?><rss version="2.0"><channel><item>
+          <title>Cairo.Station.1958.1080p.AMZN.WEB-DL.DDP2.0.H.264-TEPES.mkv</title>
+          <guid>cairo-atlas</guid>
+          <link>https://nzbatlas.com/getnzb/cairo.nzb</link>
+          <category>2000</category>
+        </item></channel></rss>`,
+      };
+    }
+    if (url.startsWith("https://members.easynews.com/")) return { json: { data: [] } };
+    return { json: {}, text: "" };
+  });
+  const config = normalizeConfig({
+    easynews: { username: "me", password: "secret" },
+    newznab: [{ name: "nzbatlas", url: "https://nzbatlas.com/api", key: "KEY" }],
+    torrent: {
+      apibay: false,
+      knaben: false,
+      bitsearch: false,
+      torrentscsv: false,
+      yts: false,
+      eztv: false,
+      nyaa: false,
+      archive: false,
+    },
+    files: { enabled: false },
+    playback: { autoCache: false },
+  });
+  const result = await handleStream(config, "movie", "tt0051390", {
+    http,
+    logger,
+    baseUrl: "https://qntm.sh",
+  });
+  const play = result.streams.find(
+    (stream) => stream.url?.includes("/p/") && /🛰 (?:Easynews|Usenet)/.test(stream.name),
+  );
+  const download = result.streams.find((stream) => stream.name === "Quantum ⬇");
+  assert.ok(play, "the stream card is present and labelled Easynews/Usenet");
+  assert.match(play.name, /🛰 Easynews/, "Easynews is the Usenet backend when configured");
+  assert.ok(!/🛰 (?:RD|TB|OC)/.test(play.name), "no debrid provider badge on an NZB stream card");
+  assert.ok(download, "the download card is present");
+  assert.match(String(download.title), /🛰 Easynews/, "the download card is labelled Easynews too");
+});
+
+test("ArabP2P logs in, searches, downloads the torrent file and exposes its private tracker", async () => {
+  const { createHash } = await import("node:crypto");
+  const { arabp2pSource, parseTorrentFile, resetArabP2PSessionsForTests } = await import(
+    "../src/sources/torrent/arabp2p.js"
+  );
+  const { trackersFromMagnet } = await import("../src/core/util.js");
+  const bencode = (value: unknown): Buffer => {
+    if (typeof value === "number") return Buffer.from(`i${value}e`);
+    if (typeof value === "string") {
+      const bytes = Buffer.from(value);
+      return Buffer.concat([Buffer.from(`${bytes.length}:`), bytes]);
+    }
+    if (Buffer.isBuffer(value)) return Buffer.concat([Buffer.from(`${value.length}:`), value]);
+    if (Array.isArray(value)) return Buffer.concat([Buffer.from("l"), ...value.map(bencode), Buffer.from("e")]);
+    if (value && typeof value === "object") {
+      const entries = Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+      return Buffer.concat([
+        Buffer.from("d"),
+        ...entries.flatMap(([key, item]) => [bencode(key), bencode(item)]),
+        Buffer.from("e"),
+      ]);
+    }
+    throw new Error("unsupported bencode value");
+  };
+  const info = bencode({ length: 2_000_000_000, name: "Cairo.Station.1958.1080p.mkv" });
+  const hash = createHash("sha1").update(info).digest("hex");
+  const tracker = "https://www.arabp2p.net/announce.php?passkey=PRIVATE123";
+  const torrentBytes = Buffer.concat([
+    Buffer.from("d8:announce"),
+    bencode(tracker),
+    Buffer.from("4:info"),
+    info,
+    Buffer.from("e"),
+  ]);
+  const parsedTorrent = parseTorrentFile(torrentBytes);
+  assert.equal(parsedTorrent?.infoHash, hash);
+  assert.deepEqual(parsedTorrent?.trackers, [tracker]);
+  assert.equal(parsedTorrent?.size, 2_000_000_000);
+
+  resetArabP2PSessionsForTests();
+  const calls: Array<{ url: string; method: string; cookie?: string; body?: string }> = [];
+  const loginPage = '<form action="index.php?page=login" method="post"><input name="uid"><input name="pwd"></form>';
+  const searchHtml = `<table><tr><td><a href="index.php?page=torrent-details&amp;id=${hash}">Cairo.Station.1958.ARABIC.1080p.WEB-DL</a></td><td>2.00 GB</td></tr></table>`;
+  const detailHtml = `<html><body><h1>Cairo.Station.1958.ARABIC.1080p.WEB-DL</h1><p>Seeders: 15</p><p>Leechers: 3</p><a href="download.php?id=${hash}&amp;f=cairo.torrent">تحميل التورنت</a></body></html>`;
+  const http: HttpClient = {
+    json: async () => {
+      throw new Error("unexpected json");
+    },
+    text: async () => {
+      throw new Error("unexpected text");
+    },
+    buffer: async (url, opts) => {
+      calls.push({
+        url,
+        method: opts?.method ?? "GET",
+        cookie: String((opts?.headers as Record<string, string> | undefined)?.cookie ?? ""),
+      });
+      if (url.includes("download.php")) return { data: torrentBytes, headers: new Headers(), status: 200 };
+      throw new Error(`unexpected buffer ${url}`);
+    },
+    raw: async (url, opts = {}) => {
+      const method = opts.method ?? "GET";
+      calls.push({
+        url,
+        method,
+        cookie: String((opts.headers as Record<string, string> | undefined)?.cookie ?? ""),
+        ...(typeof opts.body === "string" ? { body: opts.body } : {}),
+      });
+      if (url.includes("page=login") && method === "GET") {
+        const headers = new Headers();
+        headers.append("set-cookie", "xbtit_sid=sid123; path=/; HttpOnly");
+        return new Response(loginPage, { status: 200, headers });
+      }
+      if (url.includes("page=login") && method === "POST") {
+        const headers = new Headers({ location: "index.php" });
+        headers.append("set-cookie", "uid=42; path=/");
+        headers.append("set-cookie", "pass=abc; path=/");
+        return new Response("", { status: 302, headers });
+      }
+      if (url.includes("page=torrents")) return new Response(searchHtml, { status: 200 });
+      if (url.includes("page=torrent-details")) return new Response(detailHtml, { status: 200 });
+      return new Response("not found", { status: 404 });
+    },
+  };
+  const config = normalizeConfig({ arabp2p: { username: "ap-user", password: "ap-pass" } });
+  const rows = await arabp2pSource.search({ type: "movie", title: "Cairo Station", year: 1958 }, ctx(http, config), 5);
+  assert.equal(rows.length, 1);
+  const row = rows[0];
+  assert.equal(row?.infoHash, hash);
+  assert.equal(row?.sourceLabel, "ArabP2P");
+  assert.equal(row?.title, "Cairo.Station.1958.ARABIC.1080p.WEB-DL");
+  assert.equal(row?.size, 2_000_000_000);
+  assert.equal(row?.seeders, 15);
+  assert.ok(
+    trackersFromMagnet(row?.magnet).includes(tracker),
+    "the downloaded .torrent announce URL (with passkey) is kept in the magnet",
+  );
+  const loginPost = calls.find((call) => call.method === "POST");
+  assert.equal(loginPost?.body, "uid=ap-user&pwd=ap-pass");
+  const searchCall = calls.find((call) => call.url.includes("page=torrents"));
+  assert.match(searchCall?.cookie ?? "", /xbtit_sid=sid123/);
+  assert.match(searchCall?.cookie ?? "", /uid=42/);
+  const torrentCall = calls.find((call) => call.url.includes("download.php"));
+  assert.match(torrentCall?.cookie ?? "", /pass=abc/);
+});
+
+test("ArabP2P caches torrent downloads and respects the daily download cap", async () => {
+  const { createHash } = await import("node:crypto");
+  const { arabp2pSource, resetArabP2PSessionsForTests } = await import("../src/sources/torrent/arabp2p.js");
+  const bencode = (value: unknown): Buffer => {
+    if (typeof value === "number") return Buffer.from(`i${value}e`);
+    if (typeof value === "string") {
+      const bytes = Buffer.from(value);
+      return Buffer.concat([Buffer.from(`${bytes.length}:`), bytes]);
+    }
+    if (Buffer.isBuffer(value)) return Buffer.concat([Buffer.from(`${value.length}:`), value]);
+    if (Array.isArray(value)) return Buffer.concat([Buffer.from("l"), ...value.map(bencode), Buffer.from("e")]);
+    if (value && typeof value === "object") {
+      const entries = Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+      return Buffer.concat([
+        Buffer.from("d"),
+        ...entries.flatMap(([key, item]) => [bencode(key), bencode(item)]),
+        Buffer.from("e"),
+      ]);
+    }
+    throw new Error("unsupported bencode value");
+  };
+  const info = bencode({ length: 2_000_000_000, name: "Cairo.Station.1958.1080p.mkv" });
+  const hash = createHash("sha1").update(info).digest("hex");
+  const torrentBytes = Buffer.concat([Buffer.from("d4:info"), info, Buffer.from("e")]);
+  const loginPage = '<form action="index.php?page=login" method="post"><input name="uid"><input name="pwd"></form>';
+  const searchHtml = `<table><tr>
+    <td><a href="index.php?page=torrent-details&amp;id=12345">Cairo.Station.1958.ARABIC.1080p.WEB-DL</a></td>
+    <td><a href="download.php?id=12345&amp;f=cairo.torrent">تحميل</a></td>
+    <td>2.00 GB</td><td>Seeders: 15</td>
+  </tr></table>`;
+  const config = normalizeConfig({ arabp2p: { username: "ap-user", password: "ap-pass" } });
+  resetArabP2PSessionsForTests();
+  let downloads = 0;
+  let downloadStatus = 200;
+  const makeHttp = (): HttpClient => ({
+    json: async () => {
+      throw new Error("unexpected json");
+    },
+    text: async () => {
+      throw new Error("unexpected text");
+    },
+    buffer: async (url) => {
+      if (!url.includes("download.php")) throw new Error(`unexpected buffer ${url}`);
+      downloads += 1;
+      if (downloadStatus === 200) return { data: torrentBytes, headers: new Headers(), status: 200 };
+      const headers = new Headers({ "content-type": "text/html; charset=utf-8" });
+      return {
+        data: Buffer.from("<html><body>عفوا, وصلت للحد الاقصى لتحميل ملفات التورنت اليوم: 50 ملف.</body></html>"),
+        headers,
+        status: downloadStatus,
+      };
+    },
+    raw: async (url, opts = {}) => {
+      const method = opts.method ?? "GET";
+      if (url.includes("page=login") && method === "GET") {
+        const headers = new Headers();
+        headers.append("set-cookie", "xbtit_sid=sid123; path=/; HttpOnly");
+        return new Response(loginPage, { status: 200, headers });
+      }
+      if (url.includes("page=login") && method === "POST") {
+        const headers = new Headers({ location: "index.php" });
+        headers.append("set-cookie", "uid=42; path=/");
+        return new Response("", { status: 302, headers });
+      }
+      if (url.includes("page=torrents")) return new Response(searchHtml, { status: 200 });
+      return new Response("not found", { status: 404 });
+    },
+  });
+  const query = { type: "movie" as const, title: "Cairo Station", year: 1958 };
+  const first = await arabp2pSource.search(query, ctx(makeHttp(), config), 5);
+  const second = await arabp2pSource.search(query, ctx(makeHttp(), config), 5);
+  assert.equal(first[0]?.infoHash, hash);
+  assert.equal(second[0]?.infoHash, hash);
+  assert.equal(downloads, 1, "the torrent metadata is served from the cache on repeat searches");
+
+  resetArabP2PSessionsForTests();
+  downloadStatus = 429;
+  downloads = 0;
+  const blockedHttp = makeHttp();
+  const blocked = await arabp2pSource.search(query, ctx(blockedHttp, config), 5);
+  const blockedAgain = await arabp2pSource.search(query, ctx(blockedHttp, config), 5);
+  assert.deepEqual(blocked, []);
+  assert.deepEqual(blockedAgain, []);
+  assert.equal(downloads, 1, "the daily cap is remembered instead of hammering download.php");
+});
+
+test("ArabP2P credentials are masked on sealed links and appear in Configure", async () => {
+  const { maskSecrets, restoreSecrets } = await import("../src/core/sealed-config.js");
+  const { withoutCredentials } = await import("../src/core/config.js");
+  const { configurePage } = await import("../src/server/pages.js");
+  const config = normalizeConfig({ arabp2p: { username: "ap-user", password: "ap-secret" } });
+  const masked = maskSecrets(config);
+  assert.ok(!JSON.stringify(masked).includes("ap-secret"));
+  assert.equal(restoreSecrets(masked, config).arabp2p?.password, "ap-secret");
+  assert.equal(withoutCredentials(config).arabp2p, undefined);
+  const page = configurePage(config, "https://qntm.sh");
+  assert.match(page, /id="arabp2pUser"/);
+  assert.match(page, /id="arabp2pPass"/);
 });
 
 test("Easynews credentials follow the key-sharing rules", async () => {

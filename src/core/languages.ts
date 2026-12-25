@@ -35,7 +35,12 @@ export const LANGUAGES: readonly Language[] = [
   { code: "tr", name: "Turkish", region: "TR", pattern: /\b(?:turkish|tur)\b/i },
   { code: "ru", name: "Russian", region: "RU", pattern: /\b(?:russian|rus)\b/i },
   { code: "uk", name: "Ukrainian", region: "UA", pattern: /\b(?:ukrainian|ukr)\b/i },
-  { code: "ar", name: "Arabic", region: "SA", pattern: /\barabic\b/i },
+  {
+    code: "ar",
+    name: "Arabic",
+    region: "SA",
+    pattern: /\barabic\b|\b(?:ara|ar)\b|عربي|عربى|عربية|بالعربية|مدبلج|مدبلجة|دبلجة/iu,
+  },
   { code: "he", name: "Hebrew", region: "IL", pattern: /\bhebrew\b/i },
   { code: "hi", name: "Hindi", region: "IN", pattern: /\bhindi\b/i },
   { code: "ta", name: "Tamil", region: "IN", pattern: /\btamil\b/i },
@@ -50,6 +55,16 @@ export const LANGUAGES: readonly Language[] = [
 const BY_CODE = new Map(LANGUAGES.map((language) => [language.code, language]));
 const NORDIC = /\bnordic\b/i;
 const MULTI = /\b(?:multi(?:[ -]?(?:audio|lang|subs?))?|dual[ -]?audio|dual)\b/i;
+/** Arabic subtitle-only releases do not count as Arabic audio. */
+const ARABIC_SUBTITLES_ONLY =
+  /\barabic\b[\s._-]*(?:subs?|subbed|subtitles?|subtitle)\b|(?:^|[^\p{L}])(?:مترجم|مترجمة|ترجمة)(?=$|[^\p{L}])/iu;
+const ARABIC_AUDIO_TAG =
+  /\barabic\b[\s._-]*(?:dub|dubbed|audio)\b|(?:^|[^\p{L}])(?:مدبلج|مدبلجة|دبلجة)(?=$|[^\p{L}])/iu;
+
+export function isArabicSubtitlesOnly(text: string): boolean {
+  const spaced = text.replace(/[._]+/g, " ");
+  return ARABIC_SUBTITLES_ONLY.test(spaced) && !ARABIC_AUDIO_TAG.test(spaced);
+}
 /** Where the title ends: year, episode marker, resolution or source tag. */
 const TAGS_START =
   /\b(?:(?:19|20)\d{2}|S\d{1,2}(?:E\d{1,3})?|\d{1,2}x\d{2,3}|\d{3,4}p|4k|uhd|web(?:-?dl|rip)?|blu-?ray|bdrip|brrip|hdtv|dvdrip|hdrip|remux)\b/i;
@@ -103,8 +118,12 @@ export function languageFlag(code: string): string {
 /** Language codes and the multi-language marker found after the title. */
 export function detectLanguages(spacedName: string): { languages: string[]; multi: boolean } {
   const tail = tagTail(spacedName);
+  const subtitlesOnly = ARABIC_SUBTITLES_ONLY.test(spacedName) && !ARABIC_AUDIO_TAG.test(spacedName);
   const languages: string[] = [];
-  for (const language of LANGUAGES) if (language.pattern.test(tail)) languages.push(language.code);
+  for (const language of LANGUAGES) {
+    if (language.code === "ar" && subtitlesOnly) continue;
+    if (language.pattern.test(tail)) languages.push(language.code);
+  }
   if (NORDIC.test(tail))
     for (const code of ["sv", "da", "no", "fi"]) if (!languages.includes(code)) languages.push(code);
   return { languages, multi: MULTI.test(tail) };

@@ -78,7 +78,7 @@ When sharing is on, `effectiveConfig` merges the operator's values into each use
 | --- | --- |
 | `debrid` | Per provider; the user's key wins over the server's. |
 | `debridOrder` | User order first, then server order, then the default order; only configured providers remain. |
-| `newznab`, `torznab`, `prowlarr`, `easynews`, `anime` | Server value is used only if the user has none. |
+| `newznab`, `torznab`, `prowlarr`, `easynews`, `tmdb`, `tvdb`, `anime` | Server value is used only if the user has none. |
 | `files` | Server value if the user has none; otherwise a shallow merge where user fields win, `hosters` are merged per hoster, and `feeds` fall back to the server's when the user has none. |
 | `adult` | Merged when the server has adult keys; user fields win, `stashdb`/`web` from the user replace the server's. |
 | `publicUrl` | Server value if the user has none. |
@@ -104,6 +104,8 @@ environment can still be used as a fallback by the adult providers.)
 | `torznab` | array | none | See [Usenet and indexers](#usenet-and-indexers). |
 | `prowlarr` | object | none | See [Usenet and indexers](#usenet-and-indexers). |
 | `easynews` | object | none | See [Usenet and indexers](#usenet-and-indexers). |
+| `tmdb` | `{ apiKey? }` | none | Optional TMDB v3 API key for fast Arabic title alias search (movies first; series fallback); falls back to the server's `TMDB_API_KEY` when unset. |
+| `tvdb` | `{ apiKey?, pin? }` | none | Optional TheTVDB v4 API key (+ subscriber PIN when needed) for series English/Arabic titles; falls back to `TVDB_API_KEY` / `TVDB_PIN` when unset. |
 | `lists` | array (≤ 12) | none | Trakt / MDBList lists shown as catalogs: `{ source: "trakt" \| "mdblist", id, name? }`. `id` accepts a list URL, `user/list-slug`, `user/watchlist` (Trakt) or a numeric MDBList id; it is stored as `user/slug` or the number. Each list adds a movie and a series row. |
 | `library` | boolean | `false` | Adds "Your debrid library" movie and series rows with the finished downloads in your own debrid accounts (Real-Debrid, TorBox, AllDebrid, Debrid-Link, Offcloud), and matching library releases also join stream searches as cached results (shown with the 💾 badge and played from that account first). Read-only; release names are matched to their titles through Cinemeta, unmatched releases stay playable. Needs a debrid key in the link. |
 | `listKeys` | object | none | `{ trakt?: client id, mdblist?: API key }`. A list is only offered when its service has a key. Masked in encrypted links. |
@@ -164,6 +166,8 @@ All sources are on by default. Only values that differ from the default are stor
 | `torznab[]` | same shape as `newznab` | Up to 25 entries. Jackett or any Torznab endpoint. |
 | `prowlarr` | `{ url, key, indexerIds? }` | Dropped unless both `url` and `key` are set. `indexerIds`: up to 50 integers. |
 | `easynews` | `{ username, password }` | Dropped unless both are set. Easynews searches and streams Usenet itself, so no indexer or debrid is needed. Streams are played through the server's proxy, which adds the login as a header; the password never reaches the player. |
+| `tmdb` | `{ apiKey }` | Optional TMDB v3 API key (Configure → Sources & metadata → Metadata search). Resolves Arabic titles to English/Latin/translated aliases first for movies (and as series fallback); elCinema is queried only when the primary lookup returns no usable name. Falls back to the server's `TMDB_API_KEY` when unset. |
+| `tvdb` | `{ apiKey, pin? }` | Optional TheTVDB v4 API key + subscriber PIN (Configure → Sources & metadata → Metadata search). Series use TVDB English/Arabic names first; TMDB remains the series fallback and is used for movies. Falls back to the server's `TVDB_API_KEY` / `TVDB_PIN`. |
 
 NZB results need a Usenet-capable debrid provider: **TorBox** or **Offcloud**.
 
@@ -268,7 +272,7 @@ by the background refresh and the `npm run index:files` CLI. See [file-index.md]
 | `filters.languages` | `string[]` | ≤ 4 ISO 639-1 codes | `[]` | Preferred languages, best first. Releases tagged in them (FRENCH, iTA, NORDiC…) rank above others, even cached ones; MULTi releases count as a likely match. Untagged releases count as English. Unknown codes are dropped. |
 | `filters.languagesOnly` | boolean | | `false` | With `languages` set, drop releases in none of them (multi-language releases stay). |
 | `filters.requireCached` | boolean | | `false` | Only return results a debrid provider reported as cached. |
-| `filters.cacheCheckTimeoutMs` | integer | 250–15,000 | `3000` | Budget for batched cache checks at stream-listing time. |
+| `filters.cacheCheckTimeoutMs` | integer | 250–15,000 | `1500` | Budget for batched cache checks at stream-listing time. |
 
 ## Playback
 
@@ -278,8 +282,8 @@ by the background refresh and the `npm run index:files` CLI. See [file-index.md]
 | `playback.proxy` | `auto` \| `always` \| `never` | `auto` | `auto`: redirect debrid CDN links, proxy web links. `always`: proxy every link. `never`: redirect everything (web sources are still proxied because they need headers). Downloads are always proxied. |
 | `playback.resolveTimeoutMs` | integer 5,000–300,000 | `75000` | Budget for materialising an uncached torrent. |
 | `playback.p2pFallback` | boolean | `false` | Accepted and stored; reserved. P2P streams are currently returned only when no debrid key is configured. |
-| `playback.prefetchNext` | boolean | `true` | When an episode starts playing, find the release Quantum would list first for the next episode and, if it is not cached, add it to your debrid account so it is ready in time. At most once per episode per account every 6 hours; needs a torrent-capable debrid service. |
-| `playback.autoCache` | boolean | `true` | After a search, hand the best uncached releases to every configured debrid account in the background, so a later search or episode finds them cached. Skips releases that are already cached and never runs with `filters.requireCached`. |
+| `playback.prefetchNext` | boolean | `false` | Opt-in. When an episode starts playing, find the release Quantum would list first for the next episode and, if it is not cached, add it to your debrid account so it is ready in time. At most once per episode per account every 6 hours; needs a torrent-capable debrid service. |
+| `playback.autoCache` | boolean | `false` | Opt-in. After a search, hand the best uncached releases to every configured debrid account in the background, so a later search or episode finds them cached. Skips releases that are already cached and never runs with `filters.requireCached`. |
 | `playback.autoCacheLimit` | integer 0–20 | `4` | How many releases auto-cache may queue per search; each goes to every configured debrid account that supports torrents. A failed hand-off is retried on a later search. |
 
 ## Example

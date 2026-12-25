@@ -91,12 +91,24 @@ function commonArgs(): string[] {
   return args;
 }
 
+/**
+ * A JavaScript YTDLP_PATH override (for example a small Node wrapper script) runs through the
+ * current Node binary so the same override works on Windows, where shebang shell scripts cannot be
+ * executed directly via execFile.
+ */
+function command(args: string[]): { file: string; args: string[] } {
+  const bin = binary();
+  if (/\.[cm]?js$/i.test(bin)) return { file: process.execPath, args: [bin, ...args] };
+  return { file: bin, args };
+}
+
 export async function ytdlpAvailable(): Promise<boolean> {
   // Keyed by the binary path so tests (and YTDLP_PATH overrides) re-probe instead of inheriting
   // an answer for a different binary.
   return availableCache.getOrSet(`available:${binary()}`, 5 * 60_000, async () => {
     try {
-      const { stdout } = await execFileAsync(binary(), ["--version"], { timeout: 4_000 });
+      const cmd = command(["--version"]);
+      const { stdout } = await execFileAsync(cmd.file, cmd.args, { timeout: 4_000 });
       return /\d+\.\d+/.test(stdout);
     } catch {
       return false;
@@ -105,7 +117,8 @@ export async function ytdlpAvailable(): Promise<boolean> {
 }
 
 async function run(args: string[], timeoutMs: number): Promise<string> {
-  const { stdout } = await execFileAsync(binary(), [...commonArgs(), ...args], {
+  const cmd = command([...commonArgs(), ...args]);
+  const { stdout } = await execFileAsync(cmd.file, cmd.args, {
     timeout: timeoutMs,
     maxBuffer: 24 * 1024 * 1024,
   });

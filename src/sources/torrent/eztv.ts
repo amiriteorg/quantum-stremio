@@ -1,6 +1,6 @@
 import type { Candidate, SearchQuery } from "../../core/types.js";
 import type { Source, SourceContext } from "../types.js";
-import { createBaseFailover, makeTorrentCandidate, titleOnly } from "./common.js";
+import { createBaseFailover, makeTorrentCandidate, queryTitles } from "./common.js";
 
 interface EztvTorrent {
   title?: string;
@@ -39,37 +39,58 @@ export const eztvSource: Source = {
   },
   async search(query: SearchQuery, ctx: SourceContext, limit: number): Promise<Candidate[]> {
     if (ctx.config.torrent?.eztv === false) return [];
-    const params: Record<string, string> = { limit: String(Math.min(100, Math.max(30, limit))) };
-    if (query.imdbId) params.imdb_id = query.imdbId.replace(/^tt/, "");
-    else params.search = titleOnly(query);
-    const response = await eztv.json<EztvResponse>(ctx, "/api/get-torrents", params, 9_000);
-    const rows = Array.isArray(response.torrents) ? response.torrents : [];
-    const out: Candidate[] = [];
-    for (const row of rows) {
-      if (!row?.hash || !row.title) continue;
-      const season = row.season !== undefined ? Number(row.season) : undefined;
-      const episode = row.episode !== undefined ? Number(row.episode) : undefined;
-      if (query.season !== undefined && season !== undefined && season !== query.season) continue;
-      if (query.episode !== undefined && episode !== undefined && episode !== query.episode) continue;
-      const candidate = makeTorrentCandidate({
-        title: row.title,
-        sourceId: "eztv",
-        sourceLabel: "EZTV",
-        hash: row.hash,
-        magnet: row.magnet_url,
-        size: row.size_bytes,
-        seeders: row.seeds,
-        peers: row.peers,
-        pubDate: row.date_released_unix,
-        adult: false,
-        query,
-      });
-      if (candidate) {
-        if (season !== undefined) candidate.season = season;
-        if (episode !== undefined) candidate.episode = episode;
-        out.push(candidate);
+    const baseParams: Record<string, string> = { limit: String(Math.min(100, Math.max(30, limit))) };
+    let responses: EztvResponse[];
+    if (query.imdbId) {
+      baseParams.imdb_id = query.imdbId.replace(/^tt/, "");
+      responses = [await eztv.json<EztvResponse>(ctx, "/api/get-torrents", baseParams, 9_000)];
+    } else {
+      const titles = queryTitles(query);
+      if (!titles.length) return [];
+      if (titles.length === 1 && titles[0]) {
+        responses = [
+          await eztv.json<EztvResponse>(ctx, "/api/get-torrents", { ...baseParams, search: titles[0] }, 9_000),
+        ];
+      } else {
+        const settled = await Promise.allSettled(
+          titles.map((title) =>
+            eztv.json<EztvResponse>(ctx, "/api/get-torrents", { ...baseParams, search: title }, 9_000),
+          ),
+        );
+        responses = settled.map((result) => (result.status === "fulfilled" ? result.value : {}));
       }
-      if (out.length >= limit) return out;
+    }
+    const out: Candidate[] = [];
+    const seen = new Set<string>();
+    for (const response of responses) {
+      const rows = Array.isArray(response.torrents) ? response.torrents : [];
+      for (const row of rows) {
+        if (!row?.hash || !row.title) continue;
+        const season = row.season !== undefined ? Number(row.season) : undefined;
+        const episode = row.episode !== undefined ? Number(row.episode) : undefined;
+        if (query.season !== undefined && season !== undefined && season !== query.season) continue;
+        if (query.episode !== undefined && episode !== undefined && episode !== query.episode) continue;
+        const candidate = makeTorrentCandidate({
+          title: row.title,
+          sourceId: "eztv",
+          sourceLabel: "EZTV",
+          hash: row.hash,
+          magnet: row.magnet_url,
+          size: row.size_bytes,
+          seeders: row.seeds,
+          peers: row.peers,
+          pubDate: row.date_released_unix,
+          adult: false,
+          query,
+        });
+        if (candidate && !seen.has(candidate.key)) {
+          seen.add(candidate.key);
+          if (season !== undefined) candidate.season = season;
+          if (episode !== undefined) candidate.episode = episode;
+          out.push(candidate);
+        }
+        if (out.length >= limit) return out;
+      }
     }
     return out;
   },

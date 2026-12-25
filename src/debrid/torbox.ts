@@ -275,7 +275,7 @@ async function resolveTorrent(
   const ready = known && isReady(known) && known.files?.length ? known : await waitTorrent(ctx, id, deadline);
   const files = filesFrom(ready).length ? filesFrom(ready) : (cachedFiles.get(hash) ?? []).map(toCachedFile);
   const picked = pickVideoFile(files, query);
-  if (!picked?.file.id) throw new Error("TorBox torrent contains no video files");
+  if (picked?.file.id === undefined) throw new Error("TorBox torrent contains no video files");
   const url = await requestDownload(ctx, "torrents", id, String(picked.file.id), true);
   const resolved: ResolvedLink = {
     url,
@@ -348,7 +348,7 @@ async function resolveUsenet(
   if (!id) throw new Error("TorBox did not return a usenet id");
   const ready = await waitUsenet(ctx, id, deadline);
   const picked = pickVideoFile(filesFrom(ready), query);
-  if (!picked?.file.id) throw new Error("TorBox usenet download contains no video files");
+  if (picked?.file.id === undefined) throw new Error("TorBox usenet download contains no video files");
   const url = await requestDownload(ctx, "usenet", id, String(picked.file.id), true);
   const resolved: ResolvedLink = {
     url,
@@ -409,7 +409,7 @@ export async function webDownloadLink(
       if (isReady(item)) {
         const picked = pickVideoFile(filesFrom(item), { title: "" });
         const file = picked?.file ?? filesFrom(item)[0];
-        if (!file?.id) throw new Error("TorBox web download contains no files");
+        if (file?.id === undefined) throw new Error("TorBox web download contains no files");
         const url = await requestWebDownload(ctx, id, String(file.id));
         return {
           url,
@@ -450,7 +450,14 @@ export const torboxProvider: DebridProvider = {
   async library(ctx) {
     return (await myList(ctx))
       .filter((item) => isReady(item) && item.name)
-      .map((item) => ({ name: item.name as string, ...(item.hash ? { hash: item.hash.toLowerCase() } : {}) }));
+      .map((item) => {
+        const files = (item.files ?? []).map((file) => file.name ?? file.short_name ?? "").filter(Boolean);
+        return {
+          name: item.name as string,
+          ...(item.hash ? { hash: item.hash.toLowerCase() } : {}),
+          ...(files.length ? { files } : {}),
+        };
+      });
   },
   async checkCached(hashes, ctx): Promise<Map<string, CachedResult>> {
     const out = new Map<string, CachedResult>();

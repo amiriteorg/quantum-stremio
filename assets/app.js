@@ -116,14 +116,14 @@
 
   // ------------------------------------------------------------------ state
   function cfgFromPath(pathname) {
-    const m = pathname.match(/^\/app\/([A-Za-z0-9_.-]{1,16000})\/?$/);
+    const m = pathname.match(/^\/app\/([A-Za-z0-9_.-]{1,65000})\/?$/);
     if (m?.[1]) return m[1];
-    const m2 = pathname.match(/^\/([A-Za-z0-9_.-]{1,16000})\/app\/?$/);
+    const m2 = pathname.match(/^\/([A-Za-z0-9_.-]{1,65000})\/app\/?$/);
     if (m2?.[1] && m2[1] !== "app") return m2[1];
     return "";
   }
   function validCfg(value) {
-    return typeof value === "string" && value.length > 0 && value.length <= 16000 && /^[A-Za-z0-9_.-]+$/.test(value);
+    return typeof value === "string" && value.length > 0 && value.length <= 65000 && /^[A-Za-z0-9_.-]+$/.test(value);
   }
   function initialCfg() {
     const fromPath = cfgFromPath(location.pathname);
@@ -2137,7 +2137,7 @@
           <dt>Profile</dt><dd>${esc(config.name || (config.profile ? "Saved profile" : config.sealed ? "Sealed personal link" : config.hasCfg ? "Personal addon link" : "Default addon"))}</dd>
           <dt>Debrid</dt><dd>${providerHtml}</dd>
           <dt>Usenet indexers</dt><dd>${config.indexers.newznab} Newznab · ${config.indexers.torznab} Torznab · Prowlarr ${config.indexers.prowlarr ? "on" : "off"}</dd>
-          <dt>Extras</dt><dd>${[config.easynews ? "Easynews" : "", config.library ? "Debrid library" : "", config.animeEnabled ? "Anime" : "", config.adultEnabled ? "Adult catalogs" : "", config.files?.hosters?.length ? `Host logins: ${config.files.hosters.map((h) => h.label).join(", ")}` : ""].filter(Boolean).join(" · ") || "Standard"}</dd>
+          <dt>Extras</dt><dd>${[config.easynews ? "Easynews" : "", config.tmdb?.apiKey ? "TMDB" : "", config.tvdb?.apiKey ? "TVDB" : "", config.library ? "Debrid library" : "", config.animeEnabled ? "Anime" : "", config.adultEnabled ? "Adult catalogs" : "", config.files?.hosters?.length ? `Host logins: ${config.files.hosters.map((h) => h.label).join(", ")}` : ""].filter(Boolean).join(" · ") || "Standard"}</dd>
           <dt>File index</dt><dd>${formatNumber(b.index.entries)} links · ${formatNumber(b.index.safe)} in safe search · updated ${esc(formatDate(b.index.updatedAt) || "—")}</dd>
           <dt>Key sharing</dt><dd>${b.shareServerKeys ? "Operator keys are shared only for gaps in your config (ADR 0002)" : "Your own keys only — this instance never lends accounts"}</dd>
         </dl>`

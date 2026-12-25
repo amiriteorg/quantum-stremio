@@ -23,6 +23,7 @@ docker run --rm -p 7010:7010 --env-file .env -v quantum-data:/data quantum
 The image (`node:25-alpine`, multi-stage) runs as the non-root `node` user, exposes port `7010`,
 sets `SECRET_FILE=/data/quantum-secret` and has a `HEALTHCHECK` on `/health`. Mount a volume at
 `/data` and set `FILE_INDEX_FILE=/data/file-index.json` so the secret and index survive restarts.
+Optionally place a local elCinema catalogue at `/data/elcinema-index.json` (`ELCINEMA_INDEX_FILE`).
 Opt-in saved profiles live in `quantum-profiles.json` next to the index (`PROFILE_FILE` overrides) and belong in the same backup.
 
 Release tags also publish an image to the public `ghcr.io/amiriteorg/quantum-stremio` registry
@@ -133,6 +134,9 @@ Unconfigured providers are skipped. With no debrid key, torrent results fall bac
 | `TORZNAB_INDEXERS` | JSON array for Jackett/Torznab endpoints (same shape). |
 | `PROWLARR_URL` / `PROWLARR_KEY` | Prowlarr server (both required). |
 | `TRAKT_CLIENT_ID` / `MDBLIST_KEY` | Keys for list catalogs. Only lent to users with `SHARE_SERVER_KEYS=true`. |
+| `TMDB_API_KEY` | Optional TMDB v3 key (server fallback for profiles without one). Looks up English/Latin/translated titles for Arabic search first (cached); elCinema remains the fallback when unset or unmatched. |
+| `TVDB_API_KEY` / `TVDB_PIN` | Optional TheTVDB v4 key (+ subscriber PIN when required). Used first for series titles; TMDB remains for movies and as series fallback. |
+| `ELCINEMA_INDEX_FILE` | Optional local elCinema title catalogue (`/data/elcinema-index.json` in Compose; default `.quantum-elcinema-index.json`), built by the standalone `elcinema-index` tool. Checked before the live elCinema bridge; names/year/type only. See [elcinema-index.md](elcinema-index.md). |
 | `EASYNEWS_USERNAME` / `EASYNEWS_PASSWORD` | Easynews account (both required). Easynews streams pass through this server's proxy, so they use its bandwidth. |
 
 ### File hosts and file search

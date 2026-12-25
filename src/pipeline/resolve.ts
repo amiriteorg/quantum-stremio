@@ -10,7 +10,8 @@ import {
 import { resolveWebUrl, webHeaders } from "../sources/adult/web.js";
 import { hosterHasLogin, hosterLabel, hosterNeedsDebrid, resolveHoster } from "../sources/hosters/index.js";
 import { webdavAuthHeaders } from "../sources/files/webdav.js";
-import { easynewsAuth, isEasynewsUrl } from "../sources/easynews.js";
+import { easynewsAuth, findEasynewsRelease, isEasynewsUrl } from "../sources/easynews.js";
+import { easynewsNntpUrl } from "../sources/easynews-nntp.js";
 
 export interface ResolveContext {
   http: HttpClient;
@@ -85,6 +86,32 @@ export async function resolveCandidate(
     };
   }
 
+  // NZB Atlas / Newznab releases: use the visitor's Easynews account when one is configured,
+  // matching the release's file name instead of requiring a Usenet-capable debrid plan.
+  if (candidate.protocol === "nzb" && config.easynews) {
+    const easy = await findEasynewsRelease(config, candidate, query, {
+      http: ctx.http,
+      logger: ctx.logger,
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
+    });
+    if (easy?.webUrl && isEasynewsUrl(easy.webUrl)) {
+      return {
+        url: easy.webUrl,
+        headers: easynewsAuth(config.easynews),
+        filename: candidate.title,
+        ...(easy.size ? { size: easy.size } : {}),
+      };
+    }
+    // The release is not in Easynews' web search index, but its Usenet articles may still be
+    // available over the account's NNTP access. Stream them through a local Range endpoint.
+    if (!candidate.adult && candidate.nzbUrl) {
+      return {
+        url: easynewsNntpUrl(ctx.baseUrl, config, candidate, query),
+        filename: candidate.title,
+      };
+    }
+  }
+
   const providers = createDebridProviders(config);
   if (!providers.length) throw new Error("No debrid provider is configured for this account");
   // Cache status can be missing or stale here (fixed catalog rows, a check that timed out during
@@ -115,19 +142,29 @@ export async function resolveCandidate(
     );
   }
   const playback = resolvePlayback(config);
-  return resolveWithFallback(
-    config,
-    candidate,
-    query,
-    chain,
-    {
-      http: ctx.http,
-      logger: ctx.logger,
-      key: "",
-      baseUrl: ctx.baseUrl,
-      ...(ctx.clientIp ? { clientIp: ctx.clientIp } : {}),
-      ...(ctx.signal ? { signal: ctx.signal } : {}),
-    },
-    playback.resolveTimeoutMs,
-  );
+  try {
+    return await resolveWithFallback(
+      config,
+      candidate,
+      query,
+      chain,
+      {
+        http: ctx.http,
+        logger: ctx.logger,
+        key: "",
+        baseUrl: ctx.baseUrl,
+        ...(ctx.clientIp ? { clientIp: ctx.clientIp } : {}),
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      },
+      playback.resolveTimeoutMs,
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (candidate.protocol === "nzb" && config.easynews && /usenet downloads|upgrade your plan/i.test(message)) {
+      throw new Error(
+        "This NZB is not available through Easynews, and your TorBox plan does not include Usenet downloads. Enable Usenet on TorBox or pick a release that Easynews can stream.",
+      );
+    }
+    throw error;
+  }
 }

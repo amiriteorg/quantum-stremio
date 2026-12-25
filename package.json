@@ -1,6 +1,6 @@
 {
   "name": "quantum-stremio",
-  "version": "1.13.11",
+  "version": "1.13.17",
   "description": "One Stremio addon for torrents, Usenet, anime, public-domain film and file hosts, with multi-debrid playback.",
   "keywords": [
     "stremio",
@@ -33,6 +33,7 @@
     "build": "tsc -p tsconfig.json",
     "test": "tsx --test tests/*.test.ts",
     "index:files": "tsx src/scripts/index-files.ts",
+    "enrich:elcinema": "tsx src/scripts/enrich-elcinema-index.ts",
     "smoke": "tsx src/scripts/smoke.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "biome lint .",

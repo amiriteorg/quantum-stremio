@@ -1,5 +1,6 @@
 import type { Config } from "../core/types.js";
 import { apibaySource } from "./torrent/apibay.js";
+import { arabp2pSource } from "./torrent/arabp2p.js";
 import { bitsearchSource } from "./torrent/bitsearch.js";
 import { archiveSource } from "./torrent/archive.js";
 import { eztvSource } from "./torrent/eztv.js";
@@ -37,6 +38,7 @@ export function buildSources(config: Config): Source[] {
     sources.push(createNewznabSource(indexer));
   }
   if (config.prowlarr) sources.push(createProwlarrSource(config.prowlarr));
+  if (config.arabp2p) sources.push(arabp2pSource);
   if (config.easynews) sources.push(easynewsSource);
   sources.push(...fileSources(config));
   // Mainstream file-host releases from the local index (only with a debrid account).

@@ -8,10 +8,12 @@ import {
   effectiveConfig,
   configFromEnv,
   resolveFilters,
+  resolvePlayback,
   configuredDebrids,
   adultSites,
 } from "../src/core/config.js";
 import { parseReleaseName, normalizeText, looksAdult, hasEpisodeMarker } from "../src/core/title.js";
+import { isArabicSubtitlesOnly } from "../src/core/languages.js";
 import { rankCandidates, scoreCandidate } from "../src/core/scoring.js";
 import { seal, open, packId, unpackId } from "../src/core/tokens.js";
 import {
@@ -383,6 +385,70 @@ test("release names carry language tags, but titles are not mistaken for them", 
   assert.deepEqual(parseReleaseName("Movie.Title.2021.1080p.WEB-DL.GERMAN.x264-GRP").languages, ["de"]);
 });
 
+test("Arabic audio tags are detected while Arabic subtitle-only releases are not audio", () => {
+  assert.deepEqual(parseReleaseName("Cairo.Station.1958.ARABIC.1080p.WEB-DL").languages, ["ar"]);
+  assert.ok(
+    parseReleaseName("فيلم.Cairo.Station.2024.مدبلج.1080p.WEB-DL").languages?.includes("ar"),
+    "Arabic-script dubbed markers count as Arabic audio",
+  );
+  const subs = parseReleaseName("Cairo.Station.1958.Arabic.Subbed.1080p.WEB-DL");
+  assert.ok(!subs.languages?.includes("ar"), "Arabic subtitles alone do not mark the audio as Arabic");
+  assert.equal(isArabicSubtitlesOnly("Cairo.Station.1958.Arabic.Subbed.1080p.WEB-DL"), true);
+});
+
+test("Arabic audio search drops foreign-only releases but keeps Arabic-subtitled ones", () => {
+  const base = { protocol: "torrent" as const, sourceId: "test", sourceLabel: "Test" };
+  const arabic = candidate({
+    ...base,
+    title: "Cairo.Station.1958.ARABIC.1080p.WEB-DL",
+    infoHash: "a".repeat(40),
+    seeders: 10,
+  });
+  const french = candidate({
+    ...base,
+    title: "Cairo.Station.1958.FRENCH.1080p.WEB-DL",
+    infoHash: "b".repeat(40),
+    seeders: 90,
+  });
+  const subs = candidate({
+    ...base,
+    title: "Cairo.Station.1958.FRENCH.1080p.WEB-DL.Arabic.Subbed",
+    infoHash: "c".repeat(40),
+    seeders: 90,
+  });
+  const untagged = candidate({
+    ...base,
+    title: "Cairo.Station.1958.1080p.WEB-DL",
+    infoHash: "d".repeat(40),
+    seeders: 20,
+  });
+  const multi = candidate({
+    ...base,
+    title: "Cairo.Station.1958.MULTi.1080p.WEB-DL",
+    infoHash: "e".repeat(40),
+    seeders: 20,
+  });
+  const ranked = rankCandidates(
+    [untagged, french, subs, multi, arabic],
+    { type: "movie", title: "Cairo Station", year: 1958, arabicAudio: true },
+    normalizeConfig({}),
+  );
+  const hashes = ranked.map((entry) => entry.infoHash);
+  assert.ok(!hashes.includes(french.infoHash), "French-only audio is hidden");
+  assert.ok(hashes.includes(subs.infoHash), "Arabic-subtitled releases stay as a useful fallback");
+  assert.ok(hashes.includes(arabic.infoHash), "Arabic audio is kept");
+  assert.ok(hashes.includes(untagged.infoHash), "untagged Arabic-origin releases are still kept");
+  assert.ok(hashes.includes(multi.infoHash), "multi-audio is kept");
+  assert.ok(
+    hashes.indexOf(arabic.infoHash) < hashes.indexOf(subs.infoHash),
+    "Arabic audio ranks above Arabic-subtitled releases",
+  );
+  assert.ok(
+    hashes.indexOf(arabic.infoHash) < hashes.indexOf(untagged.infoHash),
+    "tagged Arabic audio ranks above untagged releases",
+  );
+});
+
 test("preferred languages outrank the cache bonus and languagesOnly filters", () => {
   const english = candidate({ title: "The.Matrix.1999.1080p.BluRay.x264-GRP", cachedBy: ["torbox"], seeders: 900 });
   const french = candidate({
@@ -546,7 +612,12 @@ test("next episode prefetch adds the top uncached release once, and only with a 
   const torrentOnly = {
     torrent: { knaben: false, yts: false, eztv: false, torrentscsv: false, nyaa: false, archive: false },
   };
-  const withDebrid = normalizeConfig({ debrid: { premiumize: "PM" }, files: { streams: false }, ...torrentOnly });
+  const withDebrid = normalizeConfig({
+    debrid: { premiumize: "PM" },
+    files: { streams: false },
+    playback: { prefetchNext: true },
+    ...torrentOnly,
+  });
 
   assert.equal(
     await prefetchNextEpisode(normalizeConfig(torrentOnly), query, { http, logger, baseUrl: "http://x" }),
@@ -851,6 +922,25 @@ test("maxPerResolution caps streams per resolution after ranking", () => {
   assert.equal(rankCandidates(list, query, normalizeConfig({})).length, 3);
 });
 
+test("ordinary searches drop adult candidates even when adult catalogs are enabled", () => {
+  const config = normalizeConfig({ adult: { enabled: true } });
+  const adult = candidate({
+    title: "Up.and.Down.2026.XXX.1080p.WEB-GRP",
+    infoHash: "e".repeat(40),
+    seeders: 20,
+  });
+  assert.equal(
+    rankCandidates([adult], { type: "movie", title: "Up and Down", year: 2026 }, config).length,
+    0,
+    "adult copies never leak into ordinary movies/series when showInMain is off",
+  );
+  assert.equal(
+    rankCandidates([adult], { type: "movie", title: "Up and Down", year: 2026, adult: true }, config).length,
+    1,
+    "explicit adult searches still find them",
+  );
+});
+
 test("excludeHdr drops HDR and Dolby Vision releases when configured", () => {
   const query = { type: "movie" as const, title: "The Matrix", year: 1999 };
   const hdr = candidate({
@@ -923,6 +1013,37 @@ test("unbounded filter limits are accepted and ranking stops slicing at zero", (
   assert.equal(capped.length, 2);
 });
 
+test("stopword-only titles such as From still score releases", () => {
+  const release = candidate({
+    title: "From.2022.S01E01.1080p.WEB.h264-GRP",
+    infoHash: "9".repeat(40),
+  });
+  const result = scoreCandidate(release, {
+    type: "series",
+    title: "From",
+    year: 2022,
+    season: 1,
+    episode: 1,
+    imdbId: "tt9813792",
+    altTitles: ["فروم", "الفخ", "مِن"],
+  });
+  assert.equal(result.rejected, false, JSON.stringify(result));
+  assert.ok(result.coverage > 0.9);
+  const unrelated = candidate({
+    title: "How.To.Get.To.Heaven.From.Belfast.S01E01.1080p.WEB-DL",
+    infoHash: "8".repeat(40),
+  });
+  const wrong = scoreCandidate(unrelated, {
+    type: "series",
+    title: "From",
+    year: 2022,
+    season: 1,
+    episode: 1,
+    imdbId: "tt9813792",
+  });
+  assert.equal(wrong.rejected, true, "a generic word later in another title is not a match");
+});
+
 test("auto-cache queues a few uncached releases once and marks them as warming", async () => {
   const { scheduleWarmCache, resetWarmCacheForTests } = await import("../src/debrid/warm.js");
   resetWarmCacheForTests();
@@ -936,7 +1057,7 @@ test("auto-cache queues a few uncached releases once and marks them as warming",
   const logger = { debug() {}, info() {}, warn() {}, error() {} } as never;
   const config = normalizeConfig({
     debrid: { torbox: "TBKEY" },
-    playback: { autoCacheLimit: 2 },
+    playback: { autoCache: true, autoCacheLimit: 2 },
   });
   const context = { http, logger, baseUrl: "https://qntm.sh" };
   const uncached = (n: number) =>
@@ -947,6 +1068,8 @@ test("auto-cache queues a few uncached releases once and marks them as warming",
     cachedBy: ["torbox"],
   });
   const batch = [cached, uncached(1), uncached(2), uncached(3)];
+  const disabledByDefault = normalizeConfig({ debrid: { torbox: "TBKEY" } });
+  assert.equal(scheduleWarmCache(disabledByDefault, batch, context), 0, "auto-cache is opt-in and off by default");
   assert.equal(scheduleWarmCache(config, batch, context), 2);
   assert.equal(cached.warming, undefined, "an already-cached release is not sent again");
   assert.equal(batch.filter((item) => item.warming).length, 2);
@@ -1174,7 +1297,7 @@ test("auto-cache hands a release to the attached providers that do not have it c
   const logger = { debug() {}, info() {}, warn() {}, error() {} } as never;
   const config = normalizeConfig({
     debrid: { torbox: "TBKEY", realdebrid: "RDKEY" },
-    playback: { autoCacheLimit: 1 },
+    playback: { autoCache: true, autoCacheLimit: 1 },
   });
   const batch = [
     candidate({
@@ -1198,6 +1321,7 @@ test("auto-cache stays off when the user asked for cached results only", async (
   const config = normalizeConfig({
     debrid: { torbox: "TBKEY" },
     filters: { requireCached: true },
+    playback: { autoCache: true },
   });
   const batch = [candidate({ title: "The.Matrix.1999.1080p.BluRay.x264-G1", infoHash: "1".repeat(40) })];
   const queued = scheduleWarmCache(config, batch, {
@@ -1226,7 +1350,7 @@ test("auto-cache warms every configured debrid account, not just the first", asy
   const logger = { debug() {}, info() {}, warn() {}, error() {} } as never;
   const config = normalizeConfig({
     debrid: { torbox: "TBKEY", realdebrid: "RDKEY" },
-    playback: { autoCacheLimit: 1 },
+    playback: { autoCache: true, autoCacheLimit: 1 },
   });
   const batch = [candidate({ title: "The.Matrix.1999.1080p.BluRay.x264-G1", infoHash: "1".repeat(40) })];
   assert.equal(scheduleWarmCache(config, batch, { http, logger, baseUrl: "https://qntm.sh" }), 1);
@@ -1254,7 +1378,10 @@ test("a failed auto-cache hand-off is retried on a later search", async () => {
     },
   } as never;
   const logger = { debug() {}, info() {}, warn() {}, error() {} } as never;
-  const config = normalizeConfig({ debrid: { realdebrid: "RDKEY" }, playback: { autoCacheLimit: 1 } });
+  const config = normalizeConfig({
+    debrid: { realdebrid: "RDKEY" },
+    playback: { autoCache: true, autoCacheLimit: 1 },
+  });
   const batch = [candidate({ title: "The.Matrix.1999.1080p.BluRay.x264-G1", infoHash: "2".repeat(40) })];
   const context = { http, logger, baseUrl: "https://qntm.sh" };
   assert.equal(scheduleWarmCache(config, batch, context), 1);
@@ -1289,7 +1416,7 @@ test("auto-cache warms NZBs on Usenet-capable attached accounts", async () => {
   const logger = { debug() {}, info() {}, warn() {}, error() {} } as never;
   const config = normalizeConfig({
     debrid: { realdebrid: "RDKEY", offcloud: "OCKEY" },
-    playback: { autoCacheLimit: 1 },
+    playback: { autoCache: true, autoCacheLimit: 1 },
   });
   const nzb = candidate({
     title: "The.Matrix.1999.1080p.BluRay.x264-GRP",
@@ -1351,11 +1478,144 @@ test("opt-in debrid library items join stream searches as cached releases", asyn
   resetLibrarySearchCacheForTests();
 });
 
+test("debrid library fallback matches season packs to the requested episode", async () => {
+  const { libraryCandidates, resetLibrarySearchCacheForTests } = await import("../src/debrid/library.js");
+  const { resetTorboxCachesForTests } = await import("../src/debrid/torbox.js");
+  resetLibrarySearchCacheForTests();
+  resetTorboxCachesForTests();
+  const logger = { debug() {}, info() {}, warn() {}, error() {} } as never;
+  const fullPack = "c".repeat(40);
+  const partialPack = "d".repeat(40);
+  const files = (episodes: number[]) => ({
+    id: 1,
+    name: "[ArabP2P].Tale.Nazel.El.Hob.Elli.Kan.S01.720p.SHAHID.WEB-DL",
+    hash: fullPack,
+    download_state: "cached",
+    download_present: true,
+    files: episodes.map((episode) => ({
+      id: episode,
+      name: `[ArabP2P].Tale.Nazel.El.Hob.Elli.Kan.S01E${String(episode).padStart(2, "0")}.720p.SHAHID.WEB-DL.mp4`,
+      size: 400_000_000,
+    })),
+  });
+  const http = {
+    json: async (url: string) => {
+      if (!url.includes("api.torbox.app")) return [];
+      if (url.includes("/torrents/mylist")) {
+        return {
+          success: true,
+          data: [
+            files([1, 2, 3, 4]),
+            {
+              ...files([1, 2]),
+              hash: partialPack,
+              name: "Tale.Nazel.S01.1080p.SHAHID.WEB-DL",
+              files: [1, 2].map((episode) => ({
+                id: episode,
+                name: `Tale.Nazel.S01E${String(episode).padStart(2, "0")}.1080p.SHAHID.WEB-DL.mkv`,
+                size: 1_000_000_000,
+              })),
+            },
+          ],
+        };
+      }
+      return [];
+    },
+  } as never;
+  const query = {
+    type: "series" as const,
+    title: "Up and Down",
+    season: 1,
+    episode: 3,
+    altTitles: ["طالع نازل", "Tale' Nazel"],
+  };
+  const config = normalizeConfig({ debrid: { torbox: "TB-LIB-FALLBACK" } });
+  const found = await libraryCandidates(
+    config,
+    query,
+    { http, logger: logger as never, baseUrl: "https://qntm.sh" },
+    {
+      fallback: true,
+    },
+  );
+  assert.equal(found.length, 1);
+  assert.equal(found[0]?.infoHash, fullPack);
+  assert.match(found[0]?.title ?? "", /S01E03/);
+  assert.deepEqual(found[0]?.cachedBy, ["torbox"]);
+  assert.equal(
+    (await libraryCandidates(config, query, { http, logger: logger as never, baseUrl: "https://qntm.sh" })).length,
+    0,
+    "catalog listings still require the library opt-in",
+  );
+  resetLibrarySearchCacheForTests();
+  resetTorboxCachesForTests();
+});
+
+test("TorBox accepts file id 0 when resolving a cached episode", async () => {
+  const { torboxProvider, resetTorboxCachesForTests } = await import("../src/debrid/torbox.js");
+  resetTorboxCachesForTests();
+  const hash = "e".repeat(40);
+  const requested: string[] = [];
+  const http = {
+    json: async (url: string) => {
+      requested.push(url);
+      if (url.includes("/torrents/mylist")) {
+        return {
+          success: true,
+          data: [
+            {
+              id: 7,
+              name: "Tale.Nazel.S01.720p.SHAHID.WEB-DL",
+              hash,
+              download_state: "cached",
+              download_present: true,
+              files: [
+                {
+                  id: 0,
+                  name: "Tale.Nazel.S01E10.720p.SHAHID.WEB-DL.mp4",
+                  size: 490_000_000,
+                },
+              ],
+            },
+          ],
+        };
+      }
+      if (url.includes("/torrents/requestdl")) return { success: true, data: "https://cdn.torbox.example/ep10.mp4" };
+      return {};
+    },
+  } as never;
+  const logger = { debug() {}, info() {}, warn() {}, error() {} } as never;
+  const resolved = await torboxProvider.resolve(
+    {
+      key: `t:${hash}`,
+      title: "Tale.Nazel.S01.720p.SHAHID.WEB-DL",
+      parsed: parseReleaseName("Tale.Nazel.S01.720p.SHAHID.WEB-DL"),
+      protocol: "torrent",
+      sourceId: "library",
+      sourceLabel: "TorBox library",
+      infoHash: hash,
+      cachedBy: ["torbox"],
+    },
+    { type: "series", title: "Up and Down", season: 1, episode: 10 },
+    { http, logger, key: "TBKEY", baseUrl: "https://qntm.sh" },
+    { timeoutMs: 5_000 },
+  );
+  assert.equal(resolved.url, "https://cdn.torbox.example/ep10.mp4");
+  assert.match(resolved.filename ?? "", /S01E10/);
+  assert.ok(requested.some((url) => url.includes("/torrents/requestdl") && url.includes("file_id=0")));
+  resetTorboxCachesForTests();
+});
+
 test("the configure page exposes the auto-cache limit setting with its privacy note", async () => {
   const { configurePage } = await import("../src/server/pages.js");
   const html = configurePage(normalizeConfig({}), "https://qntm.sh");
   assert.ok(html.includes('id="autoCacheLimit"'));
   assert.match(html, /nothing is stored on the Quantum server/i);
+  assert.ok(!/id="autoCache"[^>]*checked/.test(html), "auto-cache is opt-in");
+  assert.ok(!/id="prefetchNext"[^>]*checked/.test(html), "next-episode prefetch is opt-in");
+  const defaults = resolvePlayback(normalizeConfig({}));
+  assert.equal(defaults.autoCache, false);
+  assert.equal(defaults.prefetchNext, false);
   const script = readFileSync(new URL("../assets/configure.js", import.meta.url), "utf8");
   assert.ok(script.includes("autoCacheLimit"), "configure.js serializes the limit");
   const roundTrip = decodeConfig(

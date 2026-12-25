@@ -1,7 +1,8 @@
+import { titleMatches } from "../core/arabic.js";
 import { looksAdult, parseReleaseName, queryMatches } from "../core/title.js";
 import type { Candidate, SearchQuery } from "../core/types.js";
 import { normalizeHash } from "../core/util.js";
-import { makeTorrentCandidate } from "./torrent/common.js";
+import { makeTorrentCandidate, queryTitles } from "./torrent/common.js";
 import { isSafeCandidate } from "./files/safety.js";
 import type { Source, SourceContext } from "./types.js";
 
@@ -73,7 +74,8 @@ function matchesQuery(hit: QntmCoreHit, title: string, query: SearchQuery): bool
     if (query.season !== undefined && season !== undefined && season !== query.season) return false;
     if (query.episode !== undefined && episode !== undefined && episode !== query.episode) return false;
   }
-  return queryMatches(query.title, [title]);
+  const bases = [query.title, ...(query.altTitles ?? [])];
+  return bases.some((base) => queryMatches(base, [title])) || titleMatches(bases, title);
 }
 
 export function createQntmCoreSource(baseUrl: string): Source {
@@ -86,59 +88,66 @@ export function createQntmCoreSource(baseUrl: string): Source {
       return Boolean(query.title.trim());
     },
     async search(query: SearchQuery, ctx: SourceContext, limit: number): Promise<Candidate[]> {
-      const title = query.title.trim();
-      if (!title) return [];
-      const params = new URLSearchParams({
-        q: title,
-        limit: String(Math.min(50, Math.max(limit * 2, 10))),
-      });
-      let body: QntmCoreSearchResponse;
-      try {
-        body = await ctx.http.json<QntmCoreSearchResponse>(`${base}/search?${params.toString()}`, {
-          timeoutMs: QNTM_CORE_TIMEOUT_MS,
-          retries: 0,
-          signal: ctx.signal,
-        });
-      } catch (error) {
-        ctx.logger.debug({ err: String(error) }, "qntm-core search failed");
-        return [];
-      }
-      const hits = Array.isArray(body?.hits) ? (body.hits as QntmCoreHit[]) : [];
+      const titles = queryTitles(query, 4);
+      if (!titles.length) return [];
       const candidates: Candidate[] = [];
-      for (const hit of hits) {
-        if (candidates.length >= Math.max(1, limit)) break;
-        const hitTitle = asString(hit?.title);
-        const hash = normalizeHash(asString(hit?.info_hash));
-        if (!hitTitle || !hash) continue;
-        if (!matchesQuery(hit, hitTitle, query)) continue;
-        const seeders = asNumber(hit.seeders);
-        const size = asNumber(hit.total_size);
-        const candidate = makeTorrentCandidate({
-          title: hitTitle,
-          sourceId: "qntm-core",
-          sourceLabel: "QNTM Index",
-          hash,
-          size,
-          seeders,
-          query,
-          fileCount: fileCount(hit.files),
-          ...(query.adult === true ? { adult: true } : {}),
+      const seen = new Set<string>();
+      for (const title of titles) {
+        const params = new URLSearchParams({
+          q: title,
+          limit: String(Math.min(50, Math.max(limit * 2, 10))),
         });
-        if (!candidate) continue;
-        if (query.adult !== true && !isSafeCandidate(candidate)) continue;
-        // year/season/episode from the index's parser fill gaps in the TS parser result.
-        const year = asNumber(hit.year);
-        const season = asNumber(hit.season);
-        const episode = asNumber(hit.episode);
-        const parsed = { ...candidate.parsed };
-        if (parsed.season === undefined && season !== undefined) parsed.season = season;
-        if (parsed.episode === undefined && episode !== undefined) parsed.episode = episode;
-        const resolvedYear = candidate.year ?? year ?? parsed.year;
-        candidates.push({
-          ...candidate,
-          parsed,
-          ...(resolvedYear !== undefined ? { year: resolvedYear } : {}),
-        });
+        let body: QntmCoreSearchResponse;
+        try {
+          body = await ctx.http.json<QntmCoreSearchResponse>(`${base}/search?${params.toString()}`, {
+            timeoutMs: QNTM_CORE_TIMEOUT_MS,
+            retries: 0,
+            signal: ctx.signal,
+          });
+        } catch (error) {
+          ctx.logger.debug({ err: String(error) }, "qntm-core search failed");
+          continue;
+        }
+        const hits = Array.isArray(body?.hits) ? (body.hits as QntmCoreHit[]) : [];
+        let added = 0;
+        for (const hit of hits) {
+          if (candidates.length >= Math.max(1, limit)) break;
+          const hitTitle = asString(hit?.title);
+          const hash = normalizeHash(asString(hit?.info_hash));
+          if (!hitTitle || !hash) continue;
+          if (!matchesQuery(hit, hitTitle, query)) continue;
+          const seeders = asNumber(hit.seeders);
+          const size = asNumber(hit.total_size);
+          const candidate = makeTorrentCandidate({
+            title: hitTitle,
+            sourceId: "qntm-core",
+            sourceLabel: "QNTM Index",
+            hash,
+            size,
+            seeders,
+            query,
+            fileCount: fileCount(hit.files),
+            ...(query.adult === true ? { adult: true } : {}),
+          });
+          if (!candidate || seen.has(candidate.key)) continue;
+          if (query.adult !== true && !isSafeCandidate(candidate)) continue;
+          // year/season/episode from the index's parser fill gaps in the TS parser result.
+          const year = asNumber(hit.year);
+          const season = asNumber(hit.season);
+          const episode = asNumber(hit.episode);
+          const parsed = { ...candidate.parsed };
+          if (parsed.season === undefined && season !== undefined) parsed.season = season;
+          if (parsed.episode === undefined && episode !== undefined) parsed.episode = episode;
+          const resolvedYear = candidate.year ?? year ?? parsed.year;
+          seen.add(candidate.key);
+          added += 1;
+          candidates.push({
+            ...candidate,
+            parsed,
+            ...(resolvedYear !== undefined ? { year: resolvedYear } : {}),
+          });
+        }
+        if (added > 0) break;
       }
       return candidates;
     },

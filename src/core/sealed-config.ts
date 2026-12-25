@@ -19,7 +19,7 @@ export const SECRET_MASK = "__quantum_saved__";
 
 const KIND = "cfg";
 
-const SECRET_NAMES = new Set(["key", "password", "apiKey", "token", "cookie", "smgCookie"]);
+const SECRET_NAMES = new Set(["key", "password", "apiKey", "pin", "token", "cookie", "smgCookie"]);
 const IDENTITY_FIELDS = ["url", "username", "user"] as const;
 
 export function isSealedSegment(segment: string): boolean {

@@ -12,6 +12,7 @@ import { smgSource } from "./smg.js";
 import { isArchive } from "./index-source.js";
 export { isArchive };
 import { createWebdavSource } from "./webdav.js";
+import { queryTitles } from "../torrent/common.js";
 import {
   filterFileIndex,
   loadFileIndex,
@@ -383,10 +384,19 @@ export async function searchFilesWithIndex(
   try {
     const entries = entriesForMode(await currentIndexEntries(), adult ? "adult" : "safe");
     const pool = opts.adultOnly ? entries.filter((entry) => !isSafeIndexEntry(entry)) : entries;
-    indexed = searchFileIndex(pool, query.title, { limit, minCoverage: 0.6 })
-      // Split archives (".part1.rar", ".zip") cannot stream; browse rows already skip them.
-      .filter((entry) => !isArchive(entry))
-      .map((entry) => entryToCandidate(entry, query.title));
+    const seenEntries = new Set<string>();
+    const found: Candidate[] = [];
+    for (const title of queryTitles(query, 4)) {
+      const hits = searchFileIndex(pool, title, { limit, minCoverage: 0.6 }).filter((entry) => !isArchive(entry));
+      for (const entry of hits) {
+        if (seenEntries.has(entry.url)) continue;
+        seenEntries.add(entry.url);
+        found.push(entryToCandidate(entry, title));
+        if (found.length >= limit) break;
+      }
+      if (found.length >= limit) break;
+    }
+    indexed = found;
   } catch {
     indexed = [];
   }

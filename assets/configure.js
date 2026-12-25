@@ -60,7 +60,7 @@
       saved = null;
     }
   }
-  const MAX_ENCODED = 16000; // the server rejects configs over 16 384 characters
+  const MAX_ENCODED = 64000; // the server rejects configs over 65 536 characters
   const WARN_URL = 3000;
 
   const $ = (id) => document.getElementById(id);
@@ -171,6 +171,18 @@
     return Number.isFinite(n) ? n : undefined;
   };
 
+  // "Second choice" is only meaningful after a preferred language: an empty first select must
+  // never promote the second choice into the first slot when the profile is saved.
+  function syncLanguageFields() {
+    const first = $("lang1");
+    const second = $("lang2");
+    if (!first || !second) return;
+    const hasFirst = Boolean(first.value.trim());
+    if (!hasFirst) second.value = "";
+    second.disabled = !hasFirst;
+    second.closest(".field")?.classList.toggle("is-disabled", !hasFirst);
+  }
+
   // ------------------------------------------------------------ row editors
   function addRow(listId, values = {}) {
     const list = $(listId);
@@ -246,6 +258,13 @@
     setVal("mdblistKey", cfg.listKeys?.mdblist || "");
     setVal("easynewsUser", cfg.easynews?.username || "");
     setVal("easynewsPass", cfg.easynews?.password || "");
+    setVal("arabp2pUser", cfg.arabp2p?.username || "");
+    setVal("arabp2pPass", cfg.arabp2p?.password || "");
+    setVal("tmdbKey", cfg.tmdb?.apiKey || "");
+    setVal("tvdbKey", cfg.tvdb?.apiKey || "");
+    setVal("tvdbPin", cfg.tvdb?.pin || "");
+    setVal("streamNameTemplate", cfg.streamNameTemplate || "");
+    setVal("streamDescriptionTemplate", cfg.streamDescriptionTemplate || "");
 
     setVal("qualities", (filters.qualities || []).join(","));
     setVal("maxResults", filters.maxResults);
@@ -261,11 +280,12 @@
     const langs = filters.languages || [];
     setVal("lang1", langs[0] || "");
     setVal("lang2", langs[1] || "");
+    syncLanguageFields();
     setChecked("languagesOnly", filters.languagesOnly === true);
     setChecked("requireCached", filters.requireCached === true);
     setChecked("downloads", playback.downloads !== false);
-    setChecked("prefetchNext", playback.prefetchNext !== false);
-    setChecked("autoCache", playback.autoCache !== false);
+    setChecked("prefetchNext", playback.prefetchNext === true);
+    setChecked("autoCache", playback.autoCache === true);
     setVal("autoCacheLimit", playback.autoCacheLimit ?? "");
     setVal("proxy", playback.proxy || "auto");
 
@@ -455,6 +475,29 @@
       if (enUser || enPass) errors.push("Easynews: enter both the username and the password.");
       delete cfg.easynews;
     }
+    const apUser = val("arabp2pUser");
+    const apPass = val("arabp2pPass");
+    if (apUser && apPass) cfg.arabp2p = { username: apUser, password: apPass };
+    else {
+      if (apUser || apPass) errors.push("ArabP2P: enter both the username and the password.");
+      delete cfg.arabp2p;
+    }
+    const tmdbKey = val("tmdbKey");
+    if (tmdbKey) cfg.tmdb = { apiKey: tmdbKey };
+    else delete cfg.tmdb;
+    const tvdbKey = val("tvdbKey");
+    const tvdbPin = val("tvdbPin");
+    if (tvdbKey) cfg.tvdb = { apiKey: tvdbKey, ...(tvdbPin ? { pin: tvdbPin } : {}) };
+    else {
+      if (tvdbPin) errors.push("TheTVDB: enter the API key together with the PIN.");
+      delete cfg.tvdb;
+    }
+    const streamNameTemplate = val("streamNameTemplate");
+    if (streamNameTemplate) cfg.streamNameTemplate = streamNameTemplate;
+    else delete cfg.streamNameTemplate;
+    const streamDescriptionTemplate = val("streamDescriptionTemplate");
+    if (streamDescriptionTemplate) cfg.streamDescriptionTemplate = streamDescriptionTemplate;
+    else delete cfg.streamDescriptionTemplate;
 
     // Filters: only values that differ from the defaults, so defaults can evolve.
     const f = {};
@@ -479,7 +522,9 @@
     if (checked("excludeCam") !== DEF.filters.excludeCam) f.excludeCam = checked("excludeCam");
     if (checked("exclude3d") !== DEF.filters.exclude3d) f.exclude3d = checked("exclude3d");
     if (checked("excludeHdr") !== DEF.filters.excludeHdr) f.excludeHdr = checked("excludeHdr");
-    const languages = [val("lang1"), val("lang2")].filter((code, i, all) => code && all.indexOf(code) === i);
+    const firstLanguage = val("lang1");
+    const secondLanguage = firstLanguage ? val("lang2") : "";
+    const languages = [firstLanguage, secondLanguage].filter((code, i, all) => code && all.indexOf(code) === i);
     if (languages.length) f.languages = languages;
     if (languages.length && checked("languagesOnly")) f.languagesOnly = true;
     if (checked("requireCached") !== DEF.filters.requireCached) f.requireCached = checked("requireCached");
@@ -658,6 +703,9 @@
       "torznab",
       "prowlarr",
       "easynews",
+      "arabp2p",
+      "tmdb",
+      "tvdb",
       "lists",
       "listKeys",
       "anime",
@@ -1061,7 +1109,11 @@
 
     // Section badges.
     const indexers =
-      (cfg.newznab?.length || 0) + (cfg.torznab?.length || 0) + (cfg.prowlarr ? 1 : 0) + (cfg.easynews ? 1 : 0);
+      (cfg.newznab?.length || 0) +
+      (cfg.torznab?.length || 0) +
+      (cfg.prowlarr ? 1 : 0) +
+      (cfg.easynews ? 1 : 0) +
+      (cfg.arabp2p ? 1 : 0);
     for (const [key, count] of [
       ["debrid", ownKeys],
       ["indexers", indexers],
@@ -1086,10 +1138,16 @@
     ].filter(Boolean);
     const filters = cfg.filters || {};
     const q = (filters.qualities || DEF.filters.qualities)[0] || "any";
+    const metadata = [cfg.tmdb?.apiKey ? "TMDB" : "", cfg.tvdb?.apiKey ? "TVDB" : ""].filter(Boolean).join("+");
     const list = $("summary");
     list.replaceChildren(
       summaryRow("Playback", active.length ? active.join(" → ") : "P2P (no debrid)"),
-      summaryRow("Sources", `${sources} public${indexers ? ` + ${indexers} indexer${indexers === 1 ? "" : "s"}` : ""}`),
+      summaryRow(
+        "Sources",
+        `${sources} public${indexers ? ` + ${indexers} indexer${indexers === 1 ? "" : "s"}` : ""}${
+          metadata ? ` · ${metadata}` : ""
+        }`,
+      ),
       summaryRow("Catalogs", catalogs.join(", ")),
       summaryRow("Best quality", `${q} · ≤${filters.maxSizeGB ?? DEF.filters.maxSizeGB} GB`),
     );
@@ -1136,6 +1194,10 @@
   };
 
   // ----------------------------------------------------------------- events
+  $("lang1")?.addEventListener("change", syncLanguageFields);
+  $("lang2")?.addEventListener("change", () => {
+    if (!val("lang1")) syncLanguageFields();
+  });
   form.addEventListener("input", scheduleRender);
   form.addEventListener("change", scheduleRender);
   form.addEventListener("submit", (event) => {

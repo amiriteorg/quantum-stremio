@@ -1,6 +1,6 @@
 import type { Candidate, SearchQuery } from "../../core/types.js";
 import type { Source, SourceContext } from "../types.js";
-import { createBaseFailover, makeTorrentCandidate, titleOnly } from "./common.js";
+import { createBaseFailover, makeTorrentCandidate, queryTitles } from "./common.js";
 
 interface YtsTorrent {
   url?: string;
@@ -60,31 +60,46 @@ export const ytsSource: Source = {
   },
   async search(query: SearchQuery, ctx: SourceContext, limit: number): Promise<Candidate[]> {
     if (ctx.config.torrent?.yts === false) return [];
-    const response = await ytsList(ctx, titleOnly(query), Math.min(30, Math.max(10, limit)));
-    const movies = response.data?.movies ?? [];
+    const titles = queryTitles(query);
+    if (!titles.length) return [];
+    const perTitle = Math.min(30, Math.max(10, limit));
+    let responses: YtsResponse[];
+    if (titles.length === 1 && titles[0]) {
+      responses = [await ytsList(ctx, titles[0], perTitle)];
+    } else {
+      const settled = await Promise.allSettled(titles.map((title) => ytsList(ctx, title, perTitle)));
+      responses = settled.map((result) => (result.status === "fulfilled" ? result.value : {}));
+    }
     const out: Candidate[] = [];
-    for (const movie of movies) {
-      if (!movie.title || !movie.torrents?.length) continue;
-      if (query.year && movie.year && Math.abs(query.year - movie.year) > 1) continue;
-      for (const torrent of movie.torrents) {
-        if (!torrent.hash) continue;
-        const candidate = makeTorrentCandidate({
-          title: `${movie.title} (${movie.year ?? ""}) ${torrent.quality ?? ""} ${torrent.type ?? ""}`.trim(),
-          sourceId: "yts",
-          sourceLabel: "YTS",
-          hash: torrent.hash,
-          size: torrent.size_bytes,
-          seeders: torrent.seeds,
-          peers: torrent.peers,
-          adult: false,
-          poster: movie.large_cover_image ?? movie.medium_cover_image ?? movie.cover_image,
-          query,
-        });
-        if (candidate) {
-          candidate.year = movie.year ?? candidate.year;
-          out.push(candidate);
+    const seen = new Set<string>();
+    for (const response of responses) {
+      const movies = response.data?.movies ?? [];
+      for (const movie of movies) {
+        if (!movie.title || !movie.torrents?.length) continue;
+        if (query.year && movie.year && Math.abs(query.year - movie.year) > 1) continue;
+        for (const torrent of movie.torrents) {
+          if (!torrent.hash) continue;
+          const candidate = makeTorrentCandidate({
+            title: `${movie.title} (${movie.year ?? ""}) ${torrent.quality ?? ""} ${torrent.type ?? ""}`.trim(),
+            sourceId: "yts",
+            sourceLabel: "YTS",
+            hash: torrent.hash,
+            size: torrent.size_bytes,
+            seeders: torrent.seeds,
+            peers: torrent.peers,
+            adult: false,
+            poster: movie.large_cover_image ?? movie.medium_cover_image ?? movie.cover_image,
+            query,
+          });
+          if (candidate) {
+            candidate.year = movie.year ?? candidate.year;
+            if (!seen.has(candidate.key)) {
+              seen.add(candidate.key);
+              out.push(candidate);
+            }
+          }
+          if (out.length >= limit) return out;
         }
-        if (out.length >= limit) return out;
       }
     }
     return out;

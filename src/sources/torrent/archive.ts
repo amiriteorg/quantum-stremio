@@ -2,6 +2,7 @@ import { createCache, cacheKey } from "../../core/cache.js";
 import type { Candidate, SearchQuery } from "../../core/types.js";
 import { parseReleaseName } from "../../core/title.js";
 import { isVideoFile, truncate } from "../../core/util.js";
+import { queryTitles } from "./common.js";
 import type { Source, SourceContext } from "../types.js";
 
 const SEARCH_TTL = 10 * 60_000;
@@ -132,30 +133,49 @@ export const archiveSource: Source = {
   },
   async search(query: SearchQuery, ctx: SourceContext, limit: number): Promise<Candidate[]> {
     if (ctx.config.torrent?.archive === false) return [];
-    const key = cacheKey(["archive", query.title.toLowerCase(), query.year, limit]);
+    const titles = queryTitles(query);
+    if (!titles.length) return [];
+    const key = cacheKey(["archive", titles.map((title) => title.toLowerCase()).join("|"), query.year, limit]);
     const results = await searchCache.getOrSet(key, SEARCH_TTL, async () => {
-      const url = new URL("https://archive.org/advancedsearch.php");
-      const terms = [`title:(${query.title.replace(/["()]/g, " ").trim()})`, "mediatype:movies"];
-      if (query.year) terms.push(`year:[${query.year - 1} TO ${query.year + 1}]`);
-      url.searchParams.set("q", terms.join(" AND "));
-      for (const field of ["identifier", "title", "year", "description"]) {
-        url.searchParams.append("fl[]", field);
+      const searchOne = async (title: string): Promise<ArchiveDoc[]> => {
+        const url = new URL("https://archive.org/advancedsearch.php");
+        const terms = [`title:(${title.replace(/["()]/g, " ").trim()})`, "mediatype:movies"];
+        if (query.year) terms.push(`year:[${query.year - 1} TO ${query.year + 1}]`);
+        url.searchParams.set("q", terms.join(" AND "));
+        for (const field of ["identifier", "title", "year", "description"]) {
+          url.searchParams.append("fl[]", field);
+        }
+        url.searchParams.set("rows", String(Math.min(12, Math.max(4, limit))));
+        url.searchParams.set("page", "1");
+        url.searchParams.set("output", "json");
+        url.searchParams.set("sort[]", "downloads desc");
+        try {
+          const response = await ctx.http.json<ArchiveSearchResponse>(url.toString(), {
+            timeoutMs: 12_000,
+            signal: ctx.signal,
+          });
+          return (response.response?.docs ?? []).filter((doc) => doc.identifier && doc.title);
+        } catch (error) {
+          ctx.logger.debug({ err: String(error), source: "archive" }, "archive search failed");
+          return [];
+        }
+      };
+      let docBatches: ArchiveDoc[][];
+      if (titles.length === 1 && titles[0]) {
+        docBatches = [await searchOne(titles[0])];
+      } else {
+        const settled = await Promise.allSettled(titles.map(searchOne));
+        docBatches = settled.map((result) => (result.status === "fulfilled" ? result.value : []));
       }
-      url.searchParams.set("rows", String(Math.min(12, Math.max(4, limit))));
-      url.searchParams.set("page", "1");
-      url.searchParams.set("output", "json");
-      url.searchParams.set("sort[]", "downloads desc");
-      let response: ArchiveSearchResponse;
-      try {
-        response = await ctx.http.json<ArchiveSearchResponse>(url.toString(), {
-          timeoutMs: 12_000,
-          signal: ctx.signal,
-        });
-      } catch (error) {
-        ctx.logger.debug({ err: String(error), source: "archive" }, "archive search failed");
-        return [];
+      const docs: ArchiveDoc[] = [];
+      const seen = new Set<string>();
+      for (const batch of docBatches) {
+        for (const doc of batch) {
+          if (!doc.identifier || seen.has(doc.identifier)) continue;
+          seen.add(doc.identifier);
+          docs.push(doc);
+        }
       }
-      const docs = (response.response?.docs ?? []).filter((doc) => doc.identifier && doc.title);
       const settled = await Promise.allSettled(docs.slice(0, 6).map((doc) => metadataCandidate(doc, query, ctx)));
       const out: Candidate[] = [];
       for (const result of settled) {

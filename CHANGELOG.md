@@ -7,6 +7,123 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **Full Arabic hamza folding and word-order matching:** normalization now folds all hamza forms
+  (`أ إ آ ٱ→ا`, `ؤ→و`, `ئ→ي`, dropping standalone `ء`) while Franco transliterations keep their
+  original carriers, and Arabic-script release names match title words in any order (ignoring the
+  definite article) as a fallback after the ordered skeleton match.
+- **Local elCinema resolution for Arabic catalog slugs:** readable Arabic slug ids resolve through
+  the local elCinema catalogue's IMDb/TVDB ids and names before any Cinemeta/TMDB/TVDB/elCinema
+  search request; Cinemeta metadata is still fetched when the IMDb id is known.
+- **Streaming platform tags:** release names are parsed for streaming platforms (`Shahid`, `Yango`,
+  `Watch It`, `OSN`, `STARZPLAY`, `TOD`, `Netflix`, `Prime Video`, `Disney+`, `Apple TV+`, `HBO Max`,
+  `Paramount+`, `Hulu`, `Peacock`), stripped from the clean title, and exposed as `{stream.platform}`
+  in stream name/description templates.
+
+- **Arabic film and series search:** Arabic titles are normalized (hamza/ya/ta-marbuta and
+  diacritics) and expanded into Franco/Arabizi spellings, so releases named in Arabic, Franco or
+  English match the same work. An elCinema bridge (cached, sequential with 429 backoff) maps
+  Arabic titles to their Latin/English names and Latin Cinemeta titles back to Arabic and
+  transliterated names. Sources (TPB, Knaben, BitSearch, Torrents-CSV, YTS, EZTV, Nyaa, Archive,
+  Torznab/Newznab, Prowlarr, Easynews, own index, file/WebDAV/RSS search) query alternative
+  spellings and dedupe results, Easynews tries Latin spellings first and stops at the first match
+  (for Arabic-audio searches it checks Arabic spellings/episode forms and prefers dubbed copies),
+  and Cinemeta catalog search falls back to elCinema Latin names for Arabic queries. Stream and
+  catalog enrichments wait at most 800–900 ms for a cold elCinema lookup and keep warming the
+  cache in the background, while the meta request prefetches the bridge so playback usually finds
+  it already cached. When keys are configured (Configure fields or `TMDB_API_KEY` /
+  `TVDB_API_KEY`), series resolve English/Arabic titles from TheTVDB first (TMDB fallback) and
+  movies from TMDB first; elCinema is queried only when the primary source returns no usable name.
+  TMDB/TVDB search titles also seed Cinemeta catalog search for Arabic queries.
+- **Optional local elCinema catalogue:** Quantum can read a small v1 JSON index of Arabic-language
+  film/series titles (Arabic and English names, year, type, work id) produced by the separate
+  `elcinema-index` tool via `ELCINEMA_INDEX_FILE` (default `.quantum-elcinema-index.json`,
+  `/data/elcinema-index.json` in Compose). Exact Arabic/Latin lookups answer instantly with no
+  network request, preferring the requested year/type and never mixing sequels; the live elCinema
+  bridge remains the fallback on a miss or when the file is absent. Only names and identifying
+  metadata are stored; the crawler lives outside Quantum and is not loaded by the server. See
+  `docs/elcinema-index.md`.
+
+### Fixed
+
+- **Easynews NNTP fallback for Atlas NZBs:** if an NZB Atlas/Newznab release is missing from the
+  Easynews web search index, Quantum reads the NZB, selects the matching video file and relays its
+  yEnc segments on demand through the visitor's Easynews NNTP account with HTTP Range support. No
+  video is written to disk and no background download continues after the player disconnects, so
+  Atlas releases such as `طالع نازل` play through Easynews without filling the addon server's disk.
+- **Cached debrid library fallback:** when a stream search finds no playable result or only Usenet
+  releases (for example on TorBox plans without Usenet and titles missing from Easynews), Quantum
+  reads the visitor's own debrid library as a read-only fallback. Season packs are matched down to
+  the requested episode file, cached TorBox/Real-Debrid releases lead the stream list, and TorBox
+  file id `0` now resolves correctly. This makes cached episodes such as `طالع نازل` play even when
+  the tracker's daily torrent-download quota is exhausted.
+- **Arabic catalog search and Easynews playback:** catalog search for an Arabic series with a
+  colon subtitle (`طالع نازل: الحب اللي كان`) now resolves the base title before querying
+  TVDB/TMDB, so it returns the right series instead of fuzzy unrelated matches. NZB Atlas playback
+  through Easynews also searches the Atlas release's own filename when catalogue aliases differ,
+  and NZB cards show Easynews as the Usenet backend when it is configured.
+- **Arabic series/movie results:** Cinemeta works with Arabic metadata now load their full Arabic
+  title (including subtitles such as `طالع نازل: الحب اللي كان`) from the public TMDB page by id
+  without an API key, keep the short/original title forms and use the Cinemeta release year, so
+  ArabP2P, NZB Atlas and Easynews all receive the right Arabic aliases. ArabP2P no longer forces
+  only `SxxExx` for series: it searches the short Arabic title and `الحلقة N`/bare forms and puts
+  matching rows ahead of generic foreign hits. Newznab/Atlas adds Arabic episode-name fallback
+  queries, Easynews searches punctuation-free Arabic episode forms, and scoring rejects foreign
+  releases that only share a generic translated word, skeleton collision or wrong year. ArabP2P
+  now caches downloaded torrent metadata, fetches only relevant episode rows, stays under the
+  tracker's downloads-per-minute limit and stops retrying once its daily download cap is hit.
+  NZB Atlas/Newznab series search falls back to free-text `Title SxxEyy`/`الحلقة N` queries when
+  `tvsearch` returns nothing, keeps canonical/folded aliases within the title budget, and recognizes
+  `AKA` alternate release titles, so dubbed series episodes show up; Easynews exact-release lookup for
+  NZB playback tries the release filename first and treats empty responses as no results, and the
+  TorBox Usenet plan error explains when the NZB is missing from Easynews. CNCVerse wrapped
+  catalog ids resolve their Arabic title from the embedded URL slug, and debrid library search
+  matches Arabic alternative titles too. Other adult catalog ids now expose their direct links:
+  packed `jstrm:`/`jstrg:` entries use their embedded info hashes, and `pornrips:` entries resolve
+  the PornRips page's public `.torrent` info hashes (so TorBox-cached scenes appear in Quantum).
+
+- **Ordinary searches with `showInMain`:** enabling "Include adult sources in ordinary
+  searches" now adds the adult pool alongside mainstream sources instead of turning the whole
+  query adult-only, so Arabic films and series still reach NZB Atlas and Easynews while adult
+  catalog items keep finding their sources.
+- **No automatic debrid downloads by default:** `playback.autoCache` and
+  `playback.prefetchNext` now default to `false`, so searching or playing a title no longer sends
+  releases to TorBox/Real-Debrid in the background unless the visitor explicitly opts in.
+- **Foreign titles and stopword names:** releases for titles made only of stopwords (such as
+  `From`) are scored with their raw tokens, and Arabic metadata translations no longer switch a
+  known English/foreign work into Arabic-audio-only mode, so foreign films and series keep their
+  normal streams. NZB Atlas transliterations strip apostrophes (`Tale' Nazel` → `Tale Nazel`) and
+  ignore unrelated free-text hits, so Arabic series such as Talea Nazil find their Atlas episodes.
+- **Arabic search speed and aliases:** TMDB/TVDB alternative titles now drop translations in
+  unrelated scripts/languages (Hebrew/CJK/Thai/Finnish/etc.) and keep Arabic/English/Turkish
+  names within a small budget, source title budgets always keep the catalog title even when many
+  aliases exist, and NZB Atlas playback falls back to the closest Easynews episode release when the
+  exact NZB name is absent, so Usenet streams play through Easynews instead of hitting a TorBox
+  plan error. Easynews caches search terms per server client for 10 minutes, bounds Arabic
+  searches to a small spelling budget, and stops on HTTP 429 instead of retrying the quota; NZB
+  Atlas TV searches run sequentially and its slow free-text episode fallback pairs the
+  canonical/original Latin titles first and combines both results. Stream searches now cap
+  best-effort public torrent indexes at 2.5 s, Easynews at 5 s and private/Arabic sources at 7.5 s, aborting slow
+  requests instead of letting one slow tracker hold the whole response for 30–60 s; the default
+  debrid cache-check budget is 1.5 s, and known non-Arabic/Turkish works skip the alternative-title
+  lookup entirely. No-key profiles read TMDB's public `/titles` page for release-friendly
+  transliterations (`Tale' Nazel`), and NZB Atlas pages are cached for five minutes with one fast
+  TV-search attempt before the free-text fallback; inside a fallback pair, a slow sibling query is
+  aborted as soon as the other returns a relevant release.
+
+- **Tarboosh/TMDB catalog ids:** the no-key TMDB page fallback no longer gets a 403 from TMDB's
+  CDN, Tarboosh ids request their Arabic title, and that title joins the search aliases so
+  Arabic-audio filtering applies to dubbed Turkish catalog entries.
+- **Easynews Arabic dub search:** Arabic-audio searches try Arabic-script titles and
+  original-title aliases ahead of the English catalog title, continue instead of stopping on
+  foreign-audio matches, parse `الحلقة N`/ordinal episode markers, and retry Arabic
+  episode/title spellings when `SxxExx` finds nothing.
+- **Configure language choices:** choosing a "Second choice" language while "Preferred language"
+  is "Any language" no longer promotes it into the preferred slot on save (which could turn on
+  language-only filtering and hide results). The second-choice select is disabled and cleared
+  until a preferred language is chosen.
+
 ## [1.13.11] - 2026-12-18
 
 ### Fixed
