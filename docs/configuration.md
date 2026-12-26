@@ -236,8 +236,10 @@ debrid providers that still list them (the server refreshes Real-Debrid's, TorBo
 Debrid-Link's and Premiumize's published host lists every six hours; Offcloud follows its
 documented list; a verified snapshot covers cold starts), so a hoster login is optional. FileJoker is no longer listed by the major debrid services and needs its own login. K2S/TezFiles
 auth tokens and successful FileJoker login sessions are cached per account (short TTL) so multiple
-links do not trigger a login per play. Links whose host nothing in the document can open are kept
-but labelled "Needs debrid", and rank below links the visitor can actually play.
+links do not trigger a login per play. If a debrid fails to unlock a host, it is deprioritized for
+that host for five minutes so the next link tries a working provider first. Links whose host
+nothing in the document can open are kept but labelled "Needs debrid", and rank below links the
+visitor can actually play.
 
 ### `files.index`
 

@@ -15,7 +15,7 @@ import {
   resetHosterCachesForTests,
 } from "../src/sources/hosters/index.js";
 import { refreshDebridHosts, resetDebridHosts } from "../src/sources/hosters/debrid-hosts.js";
-import { unrestrictWithDebrid } from "../src/debrid/index.js";
+import { resetHosterDebridStateForTests, unrestrictWithDebrid } from "../src/debrid/index.js";
 import { itemCandidates, parseFeed } from "../src/sources/files/rss.js";
 import { parseSearchPage, pornddSource } from "../src/sources/files/porndd.js";
 import { bestMediaUrl, mediaUrlsFromHtml } from "../src/sources/hosters/scrape.js";
@@ -35,6 +35,7 @@ const logger = createLogger({ module: "test" });
 
 beforeEach(() => {
   resetHosterCachesForTests();
+  resetHosterDebridStateForTests();
 });
 
 // Image fetches never touch real DNS in tests: every host resolves to a public documentation address.
@@ -318,6 +319,35 @@ test("debrid unrestricts premium file-host links", async () => {
   assert.equal(resolved?.filename, "Lena.Paul.1080p.mp4");
   assert.equal(resolved?.size, 1234);
   assert.equal(resolved?.provider, "realdebrid");
+});
+
+test("a debrid that fails a host is tried last for the next link on that host", async () => {
+  let torboxCalls = 0;
+  let realDebridCalls = 0;
+  const http = {
+    json: async (url: string) => {
+      if (url.includes("torbox.app")) {
+        torboxCalls += 1;
+        throw new Error("TorBox web download unavailable");
+      }
+      if (url.includes("real-debrid.com")) {
+        realDebridCalls += 1;
+        return { download: `https://cdn.rd.example/Scene-${realDebridCalls}.mp4`, filename: "Scene.mp4" };
+      }
+      return {};
+    },
+  } as never;
+  const config = normalizeConfig({
+    debrid: { torbox: "TB", realdebrid: "RD" },
+    debridOrder: ["torbox", "realdebrid"],
+  });
+  const ctx = { http, logger, baseUrl: "https://qntm.sh" };
+  const first = await unrestrictWithDebrid("https://filer.net/file/one/Scene.mp4", config, ctx);
+  const second = await unrestrictWithDebrid("https://filer.net/file/two/Scene.mp4", config, ctx);
+  assert.equal(first?.provider, "realdebrid");
+  assert.equal(second?.provider, "realdebrid");
+  assert.equal(torboxCalls, 1, "the failed provider is not retried first on the same host");
+  assert.equal(realDebridCalls, 2);
 });
 
 test("TorBox web downloads unlock the wider hosts, including GoFile without a token", async () => {

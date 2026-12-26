@@ -1098,6 +1098,60 @@ test("resolving a torrent asks the attached providers' cache first and tries a c
   assert.ok(!seen.some((url) => url.includes("/torrents/mylist")), "TorBox was not asked to download it");
 });
 
+test("multiple cached providers race so a stalled account cannot block playback", async () => {
+  const { resolveCandidate } = await import("../src/pipeline/resolve.js");
+  const { resetRealDebridCachesForTests } = await import("../src/debrid/realdebrid.js");
+  const { resetTorboxCachesForTests } = await import("../src/debrid/torbox.js");
+  resetRealDebridCachesForTests();
+  resetTorboxCachesForTests();
+  const logger = { debug() {}, info() {}, warn() {}, error() {} } as never;
+  const hash = "d".repeat(40);
+  const http = {
+    json: async (url: string) => {
+      if (url.includes("torbox.app")) return new Promise(() => {}); // stalled account
+      if (url.includes("/torrents?limit=100")) return [];
+      if (url.includes("/torrents/addMagnet")) return { id: "RD-RACE" };
+      if (url.includes("/torrents/selectFiles/")) return {};
+      if (url.includes("/torrents/info/")) {
+        return {
+          id: "RD-RACE",
+          hash,
+          status: "downloaded",
+          files: [{ id: 1, path: "/Scene.mp4", bytes: 123, selected: 1 }],
+          links: ["https://rd.example/race-link"],
+        };
+      }
+      if (url.includes("/unrestrict/link")) {
+        return { download: "https://cdn.rd.example/race.mp4", filename: "Scene.mp4", filesize: 123 };
+      }
+      return {};
+    },
+  } as never;
+  const config = normalizeConfig({
+    debrid: { torbox: "RACE-TB", realdebrid: "RACE-RD" },
+    debridOrder: ["torbox", "realdebrid"],
+  });
+  const started = Date.now();
+  const resolved = await resolveCandidate(
+    config,
+    {
+      key: `t:${hash}`,
+      title: "The.Matrix.1999.1080p.BluRay.x264-GRP",
+      parsed: parseReleaseName("The.Matrix.1999.1080p.BluRay.x264-GRP"),
+      protocol: "torrent" as const,
+      sourceId: "test",
+      sourceLabel: "Test",
+      infoHash: hash,
+      cachedBy: ["torbox", "realdebrid"],
+    },
+    { type: "movie", title: "The Matrix", year: 1999 },
+    { http, logger: logger as never, baseUrl: "https://qntm.sh" },
+  );
+  assert.equal(resolved.provider, "realdebrid");
+  assert.equal(resolved.url, "https://cdn.rd.example/race.mp4");
+  assert.ok(Date.now() - started < 2_000, "fast cached account wins without waiting on the stalled one");
+});
+
 test("TorBox cache checks retry rate limits and return cached files", async () => {
   const { torboxProvider, resetTorboxCachesForTests } = await import("../src/debrid/torbox.js");
   const { HttpError } = await import("../src/core/http.js");

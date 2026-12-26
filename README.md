@@ -169,8 +169,10 @@ from environment variables are never lent to users unless the operator sets
   repeated searches do not re-hit provider APIs for the same hashes. The play endpoint
   materialises an uncached torrent only when you press play.
 - Provider order is cached-first, then `realdebrid → torbox → alldebrid → debridlink → premiumize → offcloud` by
-  default. The first provider that succeeds wins; failures fall through. Auto-cache hands the top
-  uncached releases to every capable account in the background so later searches play instantly.
+  default. When more than one account already has a release cached, they resolve in parallel and
+  the first success wins (slower attempts are aborted). Otherwise the first provider that
+  succeeds wins and failures fall through. Auto-cache hands the top uncached releases to every
+  capable account in the background so later searches play instantly.
 - Real-Debrid retired its instant-availability endpoint in late 2024, so RD links are resolved on
   demand.
 - Usenet (NZB) results require **TorBox** or **Offcloud**. Newznab aggregators such as **nzb.life**
@@ -213,8 +215,9 @@ the third-party RSS feeds, forum listings and search-engine dorks you configure.
   login (email and password — website accounts have no API key) or a browser session cookie
   (`files.hosters.filejoker.cookie`, useful when server logins hit FileJoker's captcha); a
   K2S/TezFiles login also works. Per-account K2S/TezFiles auth tokens and FileJoker login sessions are
-  reused for their TTL, so opening several links does not log in for every play. Keyless hosts
-  resolve automatically.
+  reused for their TTL, so opening several links does not log in for every play. A debrid account
+  that failed to unlock a host is tried last for that host for five minutes, so the next link uses
+  a working account first. Keyless hosts resolve automatically.
 
 **→ [docs/file-index.md](docs/file-index.md)** explains sources, politeness limits and the index
 format.
