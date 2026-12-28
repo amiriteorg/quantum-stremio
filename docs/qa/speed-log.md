@@ -2,6 +2,90 @@
 
 All live measurements are against `https://qntm.sh` unless noted. Append new entries at the top.
 
+## 2026-12-28 — nightly budget patrol
+
+Patrol time: `2026-12-28T04:52Z`. Live version: **1.13.11** (`uptimeSeconds 13,314` at health
+fetch — ~3 h 42 m; 0 server errors on all routes).
+
+Smoke (`npm run smoke -- https://qntm.sh --deep`), exact output:
+
+```
+> quantum-stremio@1.13.11 smoke
+> tsx src/scripts/smoke.ts https://qntm.sh --deep
+
+ok    health is ok and reports routes (120 ms)
+ok    manifest is a valid Stremio manifest (21 ms)
+ok    configure page renders with its scripts under a strict CSP (165 ms)
+ok    file search, status, privacy and OpenSearch pages render (2591 ms)
+ok    API endpoints answer and reject bad input (270 ms)
+ok    rate limit headers are present (20 ms)
+ok    companion PWA shell, manifest, service worker and local search API answer (381 ms)
+ok    streams for The Matrix (public sources) (1555 ms)
+ok    no public source fails every request (639 ms)
+ok    performance budgets (warm stream ≤ 2 s, file search ≤ 2 s, Configure ≤ 200 KB) (1011 ms)
+ok    PWA budgets (page weight ≤ 250 KB, TTI proxy ≤ 2 s, player start proxy ≤ 2.5 s) (130 ms)
+ok    a file preview loads (154 ms)
+12/12 checks passed against https://qntm.sh
+```
+
+`/health` route stats (all 0 server errors):
+
+| Route | Requests | Median | p95 | Budget | Verdict |
+| --- | ---: | ---: | ---: | --- | --- |
+| Stremio details | 2,061 | 13 ms | 60 ms | — | ok |
+| Play links | 1,830 | 0 ms | 1 ms | — | ok |
+| Stremio catalogs | 1,162 | 80 ms | 5,231 ms | — | ok (no AGENTS budget) |
+| Posters & images | 886 | 1 ms | 126 ms | — | ok |
+| Subtitles | 382 | 0 ms | 57 ms | — | ok |
+| Stremio streams | 308 | 746 ms | 4,157 ms | cold p95 ≤ 12 s | PASS (34.6% — issue #31) |
+| Manifests | 218 | 1 ms | 2 ms | — | ok |
+| File search | 200 | 50 ms | **180 ms** | ≤ 2 s | PASS (9.0% — issue #32 closed) |
+| Pages | 132 | 1 ms | 2 ms | — | ok |
+| API | 5 | 1 ms | 2 ms | — | ok |
+| File previews | 3 | 20 ms | 26 ms | — | ok |
+
+Source health (overall / recent error rate, avg, p95):
+
+| Source | Requests | Errors (overall / recent) | Avg | p95 | State |
+| --- | ---: | ---: | ---: | ---: | --- |
+| apibay | 383 | **20.1% / 0%** | 538 ms | 2,159 ms | ok (recent 20 clean; last error 04:06:32Z) |
+| archive | 170 | 0% / 0% | 1,894 ms | 7,330 ms | ok |
+| eztv | 205 | 0% / 0% | 181 ms | 2,185 ms | ok |
+| index | 381 | 0% / 0% | 91 ms | 2,179 ms | ok |
+| knaben | 383 | 0% / 0% | 532 ms | 2,303 ms | ok |
+| nyaa | 205 | 0% / 0% | 333 ms | 586 ms | ok |
+| torrentscsv | 383 | **5.2% / 10%** | 50 ms | 143 ms | degraded (last error 04:40:32Z) |
+| yts | 170 | 0% / 0% | 466 ms | 2,383 ms | ok |
+
+No source fails every request (`no public source fails every request` passed). apibay's 20.1%
+overall error rate is offset by a clean recent window (20 requests, 0%); torrentscsv is noted
+for follow-up but is not a budget breach.
+
+Index: **242,146 links** (**66,918 safe**), last refresh at `2026-12-28T03:27:12Z` — **382 new
+links from 25 sources**, **1 failed** (Search-engine discovery), duration **131,876 ms (2.2 min)**
+vs ≤ 10 min budget — PASS; 2 h cadence (`updatedAt 2026-12-28T03:25:02Z`). Host counts include
+FileJoker 65,566, K2S 57,676, Rapidgator 37,157 and Nitroflare 26,391.
+
+Measured budgets:
+
+- Configure page + assets: **182,041 / 200,000 bytes (91.0%)** PASS — within 20% of budget;
+  issue #18 updated (17,959 bytes headroom).
+- PWA `/app`: page weight **229,297 / 250,000 bytes (91.7%)**; TTI proxy **979 / 2,000 ms**;
+  player start proxy **979 / 2,500 ms** — all PASS; page weight within 20% → issue #18 updated.
+- Warm stream / file search / Configure smoke check: **1,011 ms** PASS. Separate patrol timings:
+  warm stream **650 ms** (≤ 2 s), warm file search **429 ms** (≤ 2 s), Configure render **22 ms**.
+- File search `/health` p95 **180 ms** vs ≤ 2 s PASS (9.0%; 200 requests, 0 server errors) —
+  previous **URGENT** regression issue #32 closed as resolved.
+- Stremio streams p95 **4,157 ms** vs ≤ 12 s cold budget — PASS (34.6%, 7,843 ms headroom;
+  issue #31 commented, not within 20%).
+- Index refresh duration **131,876 ms** (2.2 min) vs ≤ 10 min — PASS. Last refresh reported
+  1 failing source (Search-engine discovery); no source fails every request.
+
+Verdict: **all budgets pass, 12/12 deep smoke checks, no budget breached (not urgent).**
+Configure/PWA page-weight headroom remains tracked in issue #18; streams p95 is 34.6% of budget
+(issue #31); file-search headroom issue #32 is closed. No unverified budget: index refresh
+duration was reported by `/api/files/status`.
+
 ## 2026-12-21 — nightly budget patrol
 
 Patrol time: `2026-12-21T05:00Z`. Live version: **1.13.11** (`uptimeSeconds 341` at health fetch —
