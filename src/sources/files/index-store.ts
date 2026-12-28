@@ -3,13 +3,13 @@ import { dirname, resolve } from "node:path";
 import {
   hasEpisodeMarker,
   normalizeText,
-  quickQuality,
+  quickQualityNormalized,
   significantTokens,
   tokensFromNormalized,
 } from "../../core/title.js";
 import { detectLanguages } from "../../core/languages.js";
 import type { HosterId } from "../hosters/index.js";
-import { hosterIdForUrl } from "../hosters/index.js";
+import { hosterIdForHost } from "../hosters/index.js";
 import { isBlockedContent } from "./blocklist.js";
 import { isSafeIndexEntry } from "./safety.js";
 import { storedImageUrl } from "./post-images.js";
@@ -61,8 +61,8 @@ function decodeSegment(value: string): string {
   }
 }
 
-/** Canonical form used for deduplication; undefined when not a usable link. */
-export function normalizeFileUrl(raw: string): string | undefined {
+/** Canonical URL object plus its detected hoster; undefined when not a usable link. */
+function normalizeUrlObject(raw: string): { url: URL; hoster: HosterId | undefined } | undefined {
   let url: URL;
   try {
     url = new URL(raw.trim());
@@ -72,13 +72,22 @@ export function normalizeFileUrl(raw: string): string | undefined {
   if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
   if (!url.hostname.includes(".")) return undefined;
   // Mega keeps the file's decryption key in the fragment: https://mega.nz/file/ID#KEY
-  const kind = hosterIdForUrl(url.toString());
-  if (kind !== "mega") url.hash = "";
-  for (const key of [...url.searchParams.keys()]) {
-    if (/^(?:utm_|ref$|aff|affiliate|source$|src$)/i.test(key)) url.searchParams.delete(key);
+  const hoster = hosterIdForHost(url.hostname);
+  if (hoster !== "mega" && url.hash) url.hash = "";
+  if (url.search) {
+    const removable: string[] = [];
+    url.searchParams.forEach((_, key) => {
+      if (/^(?:utm_|ref$|aff|affiliate|source$|src$)/i.test(key)) removable.push(key);
+    });
+    for (const key of removable) url.searchParams.delete(key);
   }
-  if (url.pathname.length > 1) url.pathname = url.pathname.replace(/\/+$/, "");
-  return url.toString();
+  if (url.pathname.length > 1 && url.pathname.endsWith("/")) url.pathname = url.pathname.replace(/\/+$/, "");
+  return { url, hoster };
+}
+
+/** Canonical form used for deduplication; undefined when not a usable link. */
+export function normalizeFileUrl(raw: string): string | undefined {
+  return normalizeUrlObject(raw)?.url.toString();
 }
 
 const STATIC_HOSTER_PATH =
@@ -91,13 +100,22 @@ const STATIC_HOSTER_PATH =
 export function isIndexableFileUrl(raw: string, hoster?: HosterId): boolean {
   const normalized = normalizeFileUrl(raw);
   if (!normalized) return false;
+  return isIndexableNormalizedFileUrl(normalized, hoster);
+}
+
+/** Same check for a URL that already went through `normalizeFileUrl` (avoids re-parsing twice). */
+function isIndexableNormalizedFileUrl(normalized: string, hoster?: HosterId): boolean {
   let url: URL;
   try {
     url = new URL(normalized);
   } catch {
     return false;
   }
-  const kind = hoster ?? hosterIdForUrl(normalized);
+  return isIndexableParsedUrl(url, hoster);
+}
+
+function isIndexableParsedUrl(url: URL, hoster?: HosterId): boolean {
+  const kind = hoster ?? hosterIdForHost(url.hostname);
   if (!kind) return false;
   if (STATIC_HOSTER_PATH.test(url.pathname)) return false;
   const segments = url.pathname.split("/").filter(Boolean);
@@ -136,15 +154,38 @@ export function isIndexableFileUrl(raw: string, hoster?: HosterId): boolean {
 
 /** The filename part of a hoster URL, used as a fallback title and match text. */
 export function fileIndexFilename(url: string): string {
-  try {
-    const name = decodeSegment(new URL(url).pathname.split("/").filter(Boolean).pop() ?? "");
-    return name
-      .replace(/\.html?$/i, "")
-      .replace(/[_+]+/g, " ")
-      .trim();
-  } catch {
-    return "";
+  // Hot path (built for every indexed entry): slice the path without allocating a URL object.
+  let path: string;
+  const scheme = url.indexOf("://");
+  if (scheme > 0 && /^https?$/i.test(url.slice(0, scheme))) {
+    const start = url.indexOf("/", scheme + 3);
+    if (start < 0) return "";
+    let end = url.length;
+    const query = url.indexOf("?", start);
+    if (query >= 0) end = query;
+    const hash = url.indexOf("#", start);
+    if (hash >= 0 && hash < end) end = hash;
+    path = url.slice(start, end);
+  } else {
+    try {
+      path = new URL(url).pathname;
+    } catch {
+      return "";
+    }
   }
+  let slash = path.lastIndexOf("/");
+  let segment = slash >= 0 ? path.slice(slash + 1) : path;
+  while (slash >= 0 && segment === "") {
+    path = path.slice(0, slash);
+    slash = path.lastIndexOf("/");
+    segment = slash >= 0 ? path.slice(slash + 1) : path;
+  }
+  if (!segment) return "";
+  const name = (segment.includes("%") ? decodeSegment(segment) : segment)
+    .replace(/\.html?$/i, "")
+    .replace(/[_+]+/g, " ")
+    .trim();
+  return name;
 }
 
 function mergeSourceLabels(a: string, b: string): string {
@@ -169,17 +210,24 @@ export function mergeFileIndex(
 ): FileIndexEntry[] {
   const byUrl = new Map<string, FileIndexEntry>();
   for (const entry of existing) {
-    const url = normalizeFileUrl(entry.url);
-    if (url && isIndexableFileUrl(url, entry.hoster) && !isBlockedContent(entry.title, entry.source, url)) {
-      byUrl.set(url, { ...entry, url, title: cleanEntryTitle(entry.title, url) });
-    }
+    const normalized = normalizeUrlObject(entry.url);
+    if (!normalized) continue;
+    const url = normalized.url.toString();
+    if (!isIndexableParsedUrl(normalized.url, entry.hoster) || isBlockedContent(entry.title, entry.source, url))
+      continue;
+    const title = cleanEntryTitle(entry.title, url);
+    // Reuse unchanged entries so a refresh does not allocate a copy of the whole index.
+    byUrl.set(url, url === entry.url && title === entry.title ? entry : { ...entry, url, title });
   }
   for (const entry of incoming) {
-    const url = normalizeFileUrl(entry.url);
-    if (!url || !isIndexableFileUrl(url, entry.hoster) || isBlockedContent(entry.title, entry.source, url)) continue;
+    const normalized = normalizeUrlObject(entry.url);
+    if (!normalized) continue;
+    const url = normalized.url.toString();
+    if (!isIndexableParsedUrl(normalized.url, entry.hoster) || isBlockedContent(entry.title, entry.source, url))
+      continue;
     const current = byUrl.get(url);
     if (!current) {
-      byUrl.set(url, { ...entry, url });
+      byUrl.set(url, url === entry.url ? entry : { ...entry, url });
       continue;
     }
     const title = cleanEntryTitle(entry.title.length > current.title.length ? entry.title : current.title, url);
@@ -231,11 +279,10 @@ export interface FileIndexSearchOptions {
 interface SearchDoc {
   text: string;
   tokens: string[];
-  tokenSet: Set<string>;
   quality?: string;
   series: boolean;
-  /** Generic spam/listing title that should rank below a real release name. */
-  spam: boolean;
+  /** Generic spam/listing title that should rank below a real release name. Filled lazily on match. */
+  spam?: boolean;
   /** Fill lazily: most searches do not filter by language. */
   languages?: string[];
   multi?: boolean;
@@ -250,18 +297,21 @@ function docFor(entry: FileIndexEntry): SearchDoc {
     // quality, episode marker and token bag are needed; languages are computed on demand.
     const text = normalizeText(`${entry.title} ${fileIndexFilename(entry.url)}`);
     const tokens = tokensFromNormalized(text);
-    const quality = quickQuality(entry.title);
+    const quality = quickQualityNormalized(text);
     doc = {
       text,
       tokens,
-      tokenSet: new Set(tokens),
       ...(quality ? { quality } : {}),
       series: hasEpisodeMarker(text),
-      spam: SPAM_TITLE.test(entry.title),
     };
     docCache.set(entry, doc);
   }
   return doc;
+}
+
+function isSpamDoc(doc: SearchDoc, entry: FileIndexEntry): boolean {
+  if (doc.spam === undefined) doc.spam = SPAM_TITLE.test(entry.title);
+  return doc.spam;
 }
 
 function ensureLanguages(doc: SearchDoc, entry: FileIndexEntry): void {
@@ -305,7 +355,7 @@ function withinOneEdit(a: string, b: string): boolean {
 }
 
 function tokenScore(token: string, doc: SearchDoc, fuzzy: boolean): number {
-  if (doc.tokenSet.has(token)) return 1;
+  if (doc.tokens.includes(token)) return 1;
   // Prefixes: "s02" finds "s02e07", "2160" finds "2160p", "inters" finds "interstellar".
   // No raw substring matches: "lena" must not match "helena" or "paul" match "paula".
   if (token.length >= 2 && doc.tokens.some((t) => t.startsWith(token))) return 0.9;
@@ -405,7 +455,7 @@ export function searchFileIndex(
       for (const token of auxTokens) auxHits += tokenScore(token, doc, fuzzy);
       const aux = auxTokens.length ? (auxHits / auxTokens.length) * 0.05 : 0;
       const exact = phrase.length >= 3 && doc.text.includes(phrase) ? 0.3 : 0;
-      const spam = doc.spam ? 0.18 : 0;
+      const spam = isSpamDoc(doc, entry) ? 0.18 : 0;
       scored.push({
         entry,
         score: coverage + aux + exact + (QUALITY_BONUS[doc.quality ?? ""] ?? 0) - spam,

@@ -7,7 +7,9 @@ import { topCinemeta, searchCinemeta, discoverCinemeta } from "../meta/cinemeta.
 import { animeMovies, searchAnime, seasonAnime, trendingAnime } from "../meta/anilist.js";
 import { adultEnabled, adultSites, animeEnabled, configuredDebrids, fileCatalogsEnabled } from "../core/config.js";
 import { adultTagLine, detectAdultRelease } from "../core/adult-detect.js";
+import { containsArabic } from "../core/arabic.js";
 import { queryMatches } from "../core/title.js";
+import { alternativeTitles } from "../meta/elcinema.js";
 import type { AdultScene, SourceContext } from "../sources/types.js";
 import { buildAdultProviders, metadataProviders } from "../sources/index.js";
 import {
@@ -264,7 +266,21 @@ async function archiveMetas(config: Config, search: string, deps: CatalogDeps, l
     ...(deps.signal ? { signal: deps.signal } : {}),
   };
   try {
-    const candidates = await archiveSource.search({ type: "movie", title: search }, ctx, limit);
+    const altTitles = containsArabic(search)
+      ? await alternativeTitles(deps.http, search, {
+          type: "movie",
+          ...(config.tmdb?.apiKey ? { tmdbApiKey: config.tmdb.apiKey } : {}),
+          ...(config.tvdb?.apiKey ? { tvdbApiKey: config.tvdb.apiKey } : {}),
+          ...(config.tvdb?.pin ? { tvdbPin: config.tvdb.pin } : {}),
+          ...(deps.signal ? { signal: deps.signal } : {}),
+          waitMs: 900,
+        })
+      : [];
+    const candidates = await archiveSource.search(
+      { type: "movie", title: search, ...(altTitles.length ? { altTitles } : {}) },
+      ctx,
+      limit,
+    );
     return candidates.map((candidate) => candidateToMeta(candidate));
   } catch (error) {
     deps.logger.debug({ err: String(error) }, "archive catalog failed");
@@ -307,7 +323,11 @@ async function handleCatalogInner(
 
   if (id === "quantum-movies" || id === "quantum-series") {
     const metas = search
-      ? await searchCinemeta(deps.http, type, search, deps.signal)
+      ? await searchCinemeta(deps.http, type, search, deps.signal, {
+          ...(config.tmdb?.apiKey ? { tmdbApiKey: config.tmdb.apiKey } : {}),
+          ...(config.tvdb?.apiKey ? { tvdbApiKey: config.tvdb.apiKey } : {}),
+          ...(config.tvdb?.pin ? { tvdbPin: config.tvdb.pin } : {}),
+        })
       : await topCinemeta(deps.http, type, deps.signal);
     if (search && type === "movie") {
       metas.push(...(await archiveMetas(config, search, deps, 6)));
@@ -390,9 +410,19 @@ async function handleCatalogInner(
     if (!search) return { metas: [] };
     let candidates: Candidate[] = [];
     try {
+      const altTitles = adult
+        ? []
+        : await alternativeTitles(deps.http, search, {
+            type: "movie",
+            ...(config.tmdb?.apiKey ? { tmdbApiKey: config.tmdb.apiKey } : {}),
+            ...(config.tvdb?.apiKey ? { tvdbApiKey: config.tvdb.apiKey } : {}),
+            ...(config.tvdb?.pin ? { tvdbPin: config.tvdb.pin } : {}),
+            ...(deps.signal ? { signal: deps.signal } : {}),
+            waitMs: 900,
+          });
       candidates = await runSearch(
         config,
-        { type: "movie", title: search, ...(adult ? { adult: true } : {}) },
+        { type: "movie", title: search, ...(altTitles.length ? { altTitles } : {}), ...(adult ? { adult: true } : {}) },
         {
           http: deps.http,
           logger: deps.logger,
@@ -719,7 +749,10 @@ async function handleCatalogInner(
       ...(deps.signal ? { signal: deps.signal } : {}),
     };
     const genre = extra.genre?.trim();
-    const adult = adultEnabled(config);
+    // The ordinary file catalog stays safe even when adult catalogs are enabled; adult content
+    // only joins it when the visitor explicitly enabled "Include adult sources in ordinary
+    // movie searches" (and otherwise stays in the dedicated quantum-adult-* rows).
+    const adult = adultEnabled(config) && config.adult?.showInMain === true;
     const browsing = id === "quantum-files-recent" || !search;
     const { extraTerms, ...recentFilter } = fileGenreFilter(genre);
     let candidates: Candidate[] = [];
@@ -736,12 +769,24 @@ async function handleCatalogInner(
           }
         }
       } else {
+        const altTitles =
+          !adult && search
+            ? await alternativeTitles(deps.http, search, {
+                type: "movie",
+                ...(config.tmdb?.apiKey ? { tmdbApiKey: config.tmdb.apiKey } : {}),
+                ...(config.tvdb?.apiKey ? { tvdbApiKey: config.tvdb.apiKey } : {}),
+                ...(config.tvdb?.pin ? { tvdbPin: config.tvdb.pin } : {}),
+                ...(deps.signal ? { signal: deps.signal } : {}),
+                waitMs: 900,
+              })
+            : [];
         candidates = await searchFilesWithIndex(
           config,
           {
             type: "movie",
             title: search || recentFilter.word || "onlyfans",
             adult,
+            ...(altTitles.length ? { altTitles } : {}),
             ...(search && extraTerms ? { extraTerms } : {}),
           },
           ctx,

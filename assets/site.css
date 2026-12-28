@@ -2119,3 +2119,24 @@ main {
 .page-panel .notice {
   margin-top: 0;
 }
+
+/* Stream formatting template editors */
+.template-editor {
+  width: 100%;
+  min-height: 96px;
+  resize: vertical;
+  font:
+    12px / 1.45 ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Consolas,
+    monospace;
+  direction: ltr;
+  text-align: left;
+  white-space: pre-wrap;
+  tab-size: 2;
+}
+.template-editor::placeholder {
+  color: var(--muted);
+  opacity: 0.75;
+}

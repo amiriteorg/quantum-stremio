@@ -79,6 +79,9 @@ export function scheduleWarmCache(
     if (candidate.protocol === "torrent" && !candidate.infoHash) continue;
     if (candidate.protocol === "nzb" && !candidate.nzbUrl) continue;
     if (candidate.protocol !== "torrent" && candidate.protocol !== "nzb") continue;
+    // With Easynews configured, NZB Atlas releases play from the visitor's Easynews account;
+    // handing them to a torrent-only TorBox plan only produces background 403 errors.
+    if (candidate.protocol === "nzb" && config.easynews) continue;
     // Cache the release on every configured account that can fetch it: whichever service is ready
     // first serves the stream, and the rest keep it in their cloud for later. Providers that
     // already report the release cached are skipped, the others still get it. NZBs go to the

@@ -294,16 +294,27 @@ test("adult catalog search includes playable tube scenes beside file rows", asyn
   const { writeFile, rm } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  const script = join(tmpdir(), `fake-ytdlp-${process.pid}.sh`);
+  const script = join(tmpdir(), `fake-ytdlp-${process.pid}.mjs`);
+  const payload = JSON.stringify({
+    entries: [
+      {
+        title: "Tube Scene One",
+        url: "https://www.pornhub.com/view_video.php?viewkey=abc",
+        webpage_url: "https://www.pornhub.com/view_video.php?viewkey=abc",
+        thumbnail: "https://ci.example/t.jpg",
+        duration: 120,
+        extractor_key: "PornHub",
+      },
+    ],
+  });
   await writeFile(
     script,
     [
-      "#!/bin/sh",
-      'if [ "$1" = "--version" ]; then echo 2026.12.12; exit 0; fi',
-      'echo \'{"entries":[{"title":"Tube Scene One","url":"https://www.pornhub.com/view_video.php?viewkey=abc","webpage_url":"https://www.pornhub.com/view_video.php?viewkey=abc","thumbnail":"https://ci.example/t.jpg","duration":120,"extractor_key":"PornHub"}]}\'',
+      'if (process.argv.includes("--version")) { console.log("2026.12.12"); process.exit(0); }',
+      `console.log(${JSON.stringify(payload)});`,
       "",
     ].join("\n"),
-    { mode: 0o755 },
+    "utf8",
   );
   process.env.YTDLP_PATH = script;
   try {
@@ -769,17 +780,37 @@ test("the Tube catalog lists browse scenes from PornHub via yt-dlp", async () =>
   const { writeFile, readFile, rm } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  const script = join(tmpdir(), `fake-ytdlp-browse-${process.pid}.sh`);
+  const script = join(tmpdir(), `fake-ytdlp-browse-${process.pid}.mjs`);
   const countFile = join(tmpdir(), `fake-ytdlp-browse-count-${process.pid}.txt`);
+  const payload = JSON.stringify({
+    entries: [
+      {
+        title: "Top Scene One",
+        url: "https://www.pornhub.com/view_video.php?viewkey=one",
+        webpage_url: "https://www.pornhub.com/view_video.php?viewkey=one",
+        thumbnail: "https://img.example/one.jpg",
+        duration: 900,
+        extractor_key: "PornHub",
+      },
+      {
+        title: "Top Scene Two",
+        url: "https://www.pornhub.com/view_video.php?viewkey=two",
+        webpage_url: "https://www.pornhub.com/view_video.php?viewkey=two",
+        thumbnail: "https://img.example/two.jpg",
+        duration: 600,
+        extractor_key: "PornHub",
+      },
+    ],
+  });
   await writeFile(
     script,
     [
-      "#!/bin/sh",
-      'if [ "$1" = "--version" ]; then echo 2026.12.12; exit 0; fi',
-      'echo x >> "$YTDLP_COUNT_FILE"',
-      `echo '{"entries":[{"title":"Top Scene One","url":"https://www.pornhub.com/view_video.php?viewkey=one","webpage_url":"https://www.pornhub.com/view_video.php?viewkey=one","thumbnail":"https://img.example/one.jpg","duration":900,"extractor_key":"PornHub"},{"title":"Top Scene Two","url":"https://www.pornhub.com/view_video.php?viewkey=two","webpage_url":"https://www.pornhub.com/view_video.php?viewkey=two","thumbnail":"https://img.example/two.jpg","duration":600,"extractor_key":"PornHub"}]}'`,
+      'import { appendFileSync } from "node:fs";',
+      'if (process.argv.includes("--version")) { console.log("2026.12.12"); process.exit(0); }',
+      'appendFileSync(process.env.YTDLP_COUNT_FILE, "x\\n");',
+      `console.log(${JSON.stringify(payload)});`,
     ].join("\n"),
-    { mode: 0o755 },
+    "utf8",
   );
   process.env.YTDLP_PATH = script;
   process.env.YTDLP_COUNT_FILE = countFile;
@@ -1282,6 +1313,70 @@ test("tube scenes carry tags/rating into the id and detail page, with preview fa
   } finally {
     if (realYtdlp === undefined) delete process.env.YTDLP_PATH;
     else process.env.YTDLP_PATH = realYtdlp;
+  }
+});
+
+test("ordinary file catalog stays safe unless adult sources are explicitly shown in main", async () => {
+  const { saveFileIndex } = await import("../src/sources/files/index-store.js");
+  const { resetIndexEntriesCache } = await import("../src/sources/files/index.js");
+  const { handleCatalog: catalog } = await import("../src/addon/catalog.js");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { rm } = await import("node:fs/promises");
+  const path = join(tmpdir(), `quantum-files-safe-${process.pid}.json`);
+  process.env.FILE_INDEX_FILE = path;
+  const now = Date.now();
+  await saveFileIndex(
+    {
+      entries: [
+        {
+          url: "https://filejoker.net/safe000001/Interstellar.2014.1080p.mkv",
+          title: "Interstellar.2014.1080p.mkv",
+          hoster: "filejoker" as const,
+          source: "Index",
+          addedAt: now,
+        },
+        {
+          url: "https://filejoker.net/adult00001/Brazzers.25.02.11.Scene.mp4",
+          title: "Brazzers.25.02.11.Scene.mp4",
+          hoster: "filejoker" as const,
+          source: "PornBB HD Videos",
+          addedAt: now - 10,
+        },
+      ],
+      updatedAt: now,
+    },
+    path,
+  );
+  resetIndexEntriesCache();
+  const deps = { http: fakeHttp(() => ({})), logger, baseUrl: "https://qntm.sh" };
+  try {
+    const hidden = await catalog(
+      normalizeConfig({ adult: { enabled: true }, files: { enabled: true } }),
+      "movie",
+      "quantum-files-recent",
+      { skip: 0 },
+      deps,
+    );
+    assert.deepEqual(
+      hidden.metas.map((meta) => meta.name),
+      ["Interstellar.2014.1080p.mkv"],
+      "adult file rows stay in the adult catalog when showInMain is off",
+    );
+    const shown = await catalog(
+      normalizeConfig({ adult: { enabled: true, showInMain: true }, files: { enabled: true } }),
+      "movie",
+      "quantum-files-recent",
+      { skip: 0 },
+      deps,
+    );
+    assert.ok(
+      shown.metas.some((meta) => meta.name.includes("Brazzers")),
+      "the explicit include-in-main switch still opts into mixed browse rows",
+    );
+  } finally {
+    delete process.env.FILE_INDEX_FILE;
+    await rm(path, { force: true });
   }
 });
 

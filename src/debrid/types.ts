@@ -22,6 +22,8 @@ export interface LibraryItem {
   name: string;
   /** BTIH, lower case, when the service reports it. */
   hash?: string;
+  /** Video file names inside the torrent, when the service reports them. */
+  files?: string[];
 }
 
 export interface DebridProvider {

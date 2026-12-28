@@ -52,6 +52,23 @@ export interface EasynewsConfig {
   password: string;
 }
 
+export interface ArabP2PConfig {
+  username: string;
+  password: string;
+}
+
+export interface TmdbConfig {
+  /** Optional TMDB v3 API key: resolves English/Latin/translated titles for Arabic search. */
+  apiKey?: string;
+}
+
+export interface TvdbConfig {
+  /** Optional TheTVDB v4 API key: resolves English/Arabic series titles. */
+  apiKey?: string;
+  /** Subscriber PIN, required by some TheTVDB v4 keys. */
+  pin?: string;
+}
+
 export interface ProwlarrConfig {
   url: string;
   key: string;
@@ -256,6 +273,12 @@ export interface Config {
   prowlarr?: ProwlarrConfig;
   /** Easynews account: Usenet search and streaming without an indexer or debrid. */
   easynews?: EasynewsConfig;
+  /** ArabP2P private-tracker login, used server-side to search and fetch torrents. */
+  arabp2p?: ArabP2PConfig;
+  /** Optional TMDB API key for fast Arabic title alias search. */
+  tmdb?: TmdbConfig;
+  /** Optional TheTVDB v4 API key for series title aliases (movies use TMDB). */
+  tvdb?: TvdbConfig;
   /** Trakt / MDBList lists shown as catalogs. */
   lists?: ListCatalogConfig[];
   /** Show finished downloads in the user's own debrid accounts as Stremio rows (opt-in). */
@@ -268,17 +291,25 @@ export interface Config {
   playback?: PlaybackConfig;
   /** Fetch subtitles from the OpenSubtitles v3 Stremio service. */
   subtitles?: boolean;
+  /** Optional AIOStreams-style template for the stream name (empty = built-in English layout). */
+  streamNameTemplate?: string;
+  /** Optional AIOStreams-style template for the stream description/title. */
+  streamDescriptionTemplate?: string;
 }
 
 export interface SearchQuery {
   type: MediaType;
   title: string;
+  /** Alternative spellings (Arabic/Franco/English) to search alongside the primary title. */
+  altTitles?: string[];
   year?: number;
   season?: number;
   episode?: number;
   imdbId?: string;
   tvdbId?: string;
   adult?: boolean;
+  /** Ordinary search that also includes adult sources (the visitor opted in via showInMain). */
+  includeAdult?: boolean;
   /** AniList-backed anime lookup. */
   anime?: boolean;
   animeId?: number;
@@ -286,6 +317,8 @@ export interface SearchQuery {
   site?: string;
   /** Extra search terms that should not dominate title matching. */
   extraTerms?: string[];
+  /** Ordinary searches for an Arabic work keep Arabic audio and drop foreign-only releases. */
+  arabicAudio?: boolean;
 }
 
 export interface ParsedRelease {
@@ -307,6 +340,8 @@ export interface ParsedRelease {
   languages?: string[];
   /** Tagged MULTi / dual audio. */
   multi?: boolean;
+  /** Streaming platform named in the release (`Shahid`, `Yango`, `Netflix`, ...). */
+  platform?: string;
   adult?: boolean;
   cam?: boolean;
   threeD?: boolean;
@@ -408,6 +443,12 @@ export interface AddonMeta {
   released?: string;
   runtime?: string;
   genres?: string[];
+  /** Country/countries from metadata; used to detect Arabic-origin works. */
+  country?: string;
+  /** Primary metadata language, when provided (e.g. Cinemeta's "Arabic"). */
+  language?: string;
+  /** TMDB id when metadata carries one, used for country/language enrichment. */
+  tmdbId?: number;
   website?: string;
   imdbRating?: string;
   cast?: string[];

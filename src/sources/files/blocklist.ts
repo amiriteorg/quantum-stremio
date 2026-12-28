@@ -45,9 +45,35 @@ const MAINSTREAM_RELEASE =
 /** The file name in a link ("…/Some_Scene_Schoolgirl.mp4"), which often says more than the title. */
 function linkFilename(url: string | undefined): string {
   if (!url) return "";
+  let path: string;
+  const scheme = url.indexOf("://");
+  if (scheme > 0 && /^https?$/i.test(url.slice(0, scheme))) {
+    const start = url.indexOf("/", scheme + 3);
+    if (start < 0) return "";
+    let end = url.length;
+    const query = url.indexOf("?", start);
+    if (query >= 0) end = query;
+    const hash = url.indexOf("#", start);
+    if (hash >= 0 && hash < end) end = hash;
+    path = url.slice(start, end);
+  } else {
+    try {
+      path = new URL(url).pathname;
+    } catch {
+      return "";
+    }
+  }
+  let slash = path.lastIndexOf("/");
+  let name = slash >= 0 ? path.slice(slash + 1) : path;
+  while (slash >= 0 && name === "") {
+    path = path.slice(0, slash);
+    slash = path.lastIndexOf("/");
+    name = slash >= 0 ? path.slice(slash + 1) : path;
+  }
+  if (!name) return "";
   try {
-    const name = new URL(url).pathname.split("/").filter(Boolean).pop() ?? "";
-    return decodeURIComponent(name).replace(/[_+]+/g, " ");
+    const decoded = name.includes("%") ? decodeURIComponent(name) : name;
+    return /[_+]/.test(decoded) ? decoded.replace(/[_+]+/g, " ") : decoded;
   } catch {
     return "";
   }

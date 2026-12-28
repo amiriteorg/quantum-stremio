@@ -1,6 +1,7 @@
 import { VERSION } from "../version.js";
 import { timingSafeEqual } from "node:crypto";
 import { stat } from "node:fs/promises";
+import { Readable, pipeline } from "node:stream";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import {
   ConfigError,
@@ -65,6 +66,7 @@ import { checkDebridKeys, checkOtherAccounts } from "../debrid/account.js";
 import { providerBadge, providerLabel } from "../debrid/types.js";
 import { unrestrictWithDebrid } from "../debrid/index.js";
 import { resolveWebUrl } from "../sources/adult/web.js";
+import { openEasynewsNntpToken, startEasynewsNntpStream } from "../sources/easynews-nntp.js";
 import { recordRoute, routeHealth, routeKind } from "./route-stats.js";
 import {
   type AlertEvent,
@@ -218,7 +220,13 @@ function parseExtra(req: FastifyRequest): CatalogExtra {
 }
 
 function asMediaType(value: string): MediaType | undefined {
-  return value === "movie" || value === "series" ? value : undefined;
+  const lower = value.trim().toLowerCase();
+  if (lower === "movie" || lower === "series") return lower;
+  // Adult addons (e.g. TPB Porn) use `Porn` as their catalog type; Quantum treats its entries
+  // as films so their ids can be resolved like any other movie catalog item.
+  if (lower === "porn" || lower === "adult" || lower === "xxx" || lower === "other") return "movie";
+  if (lower === "tv" || lower === "anime") return "series";
+  return undefined;
 }
 
 function sendJson(reply: FastifyReply, body: unknown): void {
@@ -255,7 +263,7 @@ export function buildServer(opts: ServerOptions = {}): FastifyInstance {
     // Trust only the proxy in front of us: with `true`, a client could pick its own address via
     // X-Forwarded-For and dodge the rate limits.
     trustProxy: trustProxySetting(opts.trustProxy ?? trustProxyFromEnv()),
-    routerOptions: { maxParamLength: 20_000 },
+    routerOptions: { maxParamLength: 70_000 },
   });
   const limits = opts.rateLimits === undefined ? rateLimitsFromEnv() : (opts.rateLimits ?? undefined);
   if (limits) {
@@ -520,7 +528,7 @@ export function buildServer(opts: ServerOptions = {}): FastifyInstance {
   app.get("/app/:cfg", companionPageHandler);
   app.get("/:cfg/app", async (req, reply) => {
     const cfg = (req.params as { cfg?: string }).cfg ?? "";
-    if (!cfg || !/^[A-Za-z0-9_.-]{1,16000}$/.test(cfg)) return reply.redirect("/app", 302);
+    if (!cfg || !/^[A-Za-z0-9_.-]{1,65000}$/.test(cfg)) return reply.redirect("/app", 302);
     const search = new URL(req.url, "http://local").search;
     return reply.redirect(`/app/${cfg}${search}`, 302);
   });
@@ -913,7 +921,13 @@ export function buildServer(opts: ServerOptions = {}): FastifyInstance {
         clientIp: req.ip,
       });
       const proxyMode = resolvePlayback(config).proxy;
-      const forceProxy = mode === "d" || payload.k.protocol === "web" || proxyMode === "always";
+      const hasHeaders = Boolean(resolved.headers && Object.keys(resolved.headers).length > 0);
+      const ownStream =
+        resolved.url.startsWith(`${base.replace(/\/+$/, "")}/n/`) ||
+        resolved.url.startsWith(`${base.replace(/\/+$/, "")}/x/`) ||
+        resolved.url.startsWith(`${base.replace(/\/+$/, "")}/p/`);
+      const forceProxy =
+        !ownStream && (mode === "d" || payload.k.protocol === "web" || hasHeaders || proxyMode === "always");
       if (forceProxy) {
         const target = proxyUrl(
           base,
@@ -1019,6 +1033,78 @@ export function buildServer(opts: ServerOptions = {}): FastifyInstance {
     );
   };
   app.get("/c/:token", cloudHandler);
+
+  app.get("/n/:token", async (req, reply) => {
+    const token = (req.params as { token?: string }).token ?? "";
+    let payload: ReturnType<typeof openEasynewsNntpToken>;
+    try {
+      payload = openEasynewsNntpToken(token);
+    } catch {
+      return reply.code(400).send("Invalid Easynews stream token");
+    }
+    const config = shareKeys ? payload.c : removeServerCredentials(payload.c, envConfig);
+    if (!config.easynews || !payload.k.nzbUrl) {
+      return reply.code(400).send("Easynews is not configured for this stream");
+    }
+    try {
+      const job = await startEasynewsNntpStream(config, payload.k, payload.q, {
+        http,
+        logger: logger.child({ route: "easynews-nntp" }),
+      });
+      const total = job.totalSize;
+      const rangeHeader = req.headers.range;
+      let start = 0;
+      let end = total - 1;
+      let partial = false;
+      if (typeof rangeHeader === "string" && rangeHeader.trim()) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+        if (!match) {
+          return reply.code(416).header("content-range", `bytes */${total}`).send();
+        }
+        if (match[1] === "" && match[2]) {
+          start = Math.max(0, total - Number(match[2]));
+          end = total - 1;
+        } else {
+          start = match[1] ? Number(match[1]) : 0;
+          end = match[2] ? Number(match[2]) : total - 1;
+        }
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || end < start) {
+          return reply.code(416).header("content-range", `bytes */${total}`).send();
+        }
+        end = Math.min(end, total - 1);
+        partial = true;
+      }
+      reply.hijack();
+      reply.raw.writeHead(partial ? 206 : 200, {
+        "content-type": job.contentType,
+        "content-length": String(end - start + 1),
+        "accept-ranges": "bytes",
+        "cache-control": "private, max-age=3600",
+        "x-content-type-options": "nosniff",
+        "content-security-policy": "sandbox; default-src 'none'",
+        ...(partial ? { "content-range": `bytes ${start}-${end}/${total}` } : {}),
+      });
+      const controller = new AbortController();
+      reply.raw.once("close", () => controller.abort());
+      pipeline(Readable.from(job.read(start, end, controller.signal)), reply.raw, (error) => {
+        if (error) reply.raw.destroy();
+      });
+    } catch (error) {
+      logger.warn(
+        {
+          err: error instanceof Error ? error.message : String(error),
+          id: payload.k.title.slice(0, 80),
+        },
+        "easynews nntp stream failed",
+      );
+      if (!reply.sent) {
+        reply
+          .code(502)
+          .header("content-type", "text/plain; charset=utf-8")
+          .send("Quantum could not fetch this NZB from Easynews.");
+      }
+    }
+  });
 
   app.get("/x/:token", async (req, reply) => {
     const payload = (() => {
@@ -1498,7 +1584,7 @@ ${items
     // A companion app can pass the user's config segment so play links unlock file hosts through
     // the accounts in that link. Keep it to the URL-safe alphabet used by base64url/sealed links.
     const cfgRaw = String((req.query as { cfg?: string }).cfg ?? "").trim();
-    const cfg = /^[A-Za-z0-9_.-]{1,16000}$/.test(cfgRaw) ? cfgRaw : "";
+    const cfg = /^[A-Za-z0-9_.-]{1,65000}$/.test(cfgRaw) ? cfgRaw : "";
     let viewConfig = publicConfig;
     let cfgValid = false;
     if (cfg) {

@@ -1,4 +1,5 @@
 import { createCache, cacheKey } from "../../core/cache.js";
+import type { HttpClient } from "../../core/http.js";
 import { parseReleaseName, looksAdult, queryMatches } from "../../core/title.js";
 import type { Logger } from "../../core/types.js";
 import { packId, unpackId } from "../../core/tokens.js";
@@ -113,6 +114,31 @@ function mapScene(item: TpdbScene, kind: TpdbKind): AdultScene {
 
 function isReleaseLike(query: string): boolean {
   return /\b(?:s\d{1,2}e\d{1,3}|1080p|720p|2160p|4k|web-?dl|bluray|xxx)\b/i.test(query);
+}
+
+/** Resolve one TPDB scene/movie id (numeric or uuid) straight to metadata. */
+export async function findTpdbScene(
+  http: HttpClient,
+  apiKey: string | undefined,
+  id: string,
+  kind: TpdbKind,
+  signal?: AbortSignal,
+): Promise<AdultScene | undefined> {
+  const key = apiKey?.trim();
+  const sceneId = id.trim();
+  if (!key || !sceneId) return undefined;
+  return findCache.getOrSet(cacheKey(["tpdb-find-direct", kind, sceneId]), 6 * 60 * 60_000, async () => {
+    try {
+      const response = await http.json<{ data?: TpdbScene }>(`${API}/${kind}/${encodeURIComponent(sceneId)}`, {
+        timeoutMs: 10_000,
+        ...(signal ? { signal } : {}),
+        headers: authHeaders(key),
+      });
+      return response.data ? mapScene(response.data, kind) : undefined;
+    } catch {
+      return undefined;
+    }
+  }) as Promise<AdultScene | undefined>;
 }
 
 export function createTpdbProvider(key: string | undefined): AdultProvider {

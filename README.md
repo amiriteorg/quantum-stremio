@@ -45,6 +45,13 @@ The plain <https://qntm.sh/manifest.json> works with no configuration and return
   resolution for the rest, automatic fallback between providers, and "save to cloud" for tube scenes
   through Offcloud/TorBox web downloads.
 - **Anime:** AniList metadata, episode lists, trending/season/film catalogs; Nyaa torrents.
+- **Arabic titles:** Arabic normalization, Franco/Arabizi spellings and remote title bridges —
+  TheTVDB first for series, TMDB first for movies, configurable in Configure or via `TVDB_API_KEY`
+  / `TMDB_API_KEY` — fall back to an elCinema bridge for Egyptian transliterations, so Arabic-named
+  films and series are found from either their Arabic or Latin/English titles across sources,
+  catalogs and file search (with cached lookups). An optional local elCinema title catalogue
+  (`ELCINEMA_INDEX_FILE`, built by the standalone `elcinema-index` tool; see
+  [docs/elcinema-index.md](docs/elcinema-index.md)) makes those lookups instant.
 - **Public domain:** Internet Archive feature films, streamed directly.
 - **File hosts:** FileJoker, K2S/Keep2Share, TezFiles, GoFile, Pixeldrain, Bunkr, Turbo.cr — searchable
   through a local index of the feeds and pages you add, unlocked by your debrid account. Results show

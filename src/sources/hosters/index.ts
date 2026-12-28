@@ -429,10 +429,21 @@ const HOSTER_DOMAINS: Array<{ id: HosterId; match: RegExp }> = [
   })),
 ];
 
+const hosterHostCache = new Map<string, HosterId | undefined>();
+
+/** Hoster for an already-extracted hostname; memoised because the index repeats a few hosts. */
+export function hosterIdForHost(hostname: string): HosterId | undefined {
+  const host = hostname.toLowerCase();
+  if (hosterHostCache.has(host)) return hosterHostCache.get(host);
+  const id = HOSTER_DOMAINS.find((entry) => entry.match.test(host))?.id;
+  if (hosterHostCache.size >= 2_000) hosterHostCache.clear();
+  hosterHostCache.set(host, id);
+  return id;
+}
+
 export function hosterIdForUrl(url: string): HosterId | undefined {
   try {
-    const host = new URL(url).hostname;
-    return HOSTER_DOMAINS.find((entry) => entry.match.test(host))?.id;
+    return hosterIdForHost(new URL(url).hostname);
   } catch {
     return undefined;
   }

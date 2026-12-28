@@ -1,8 +1,30 @@
-import { languageMatch } from "./languages.js";
+import { isArabicSubtitlesOnly, languageMatch } from "./languages.js";
 import { resolveFilters } from "./config.js";
-import { significantTokens, normalizeText, seasonEpisodeLabel } from "./title.js";
+import { containsArabic, originalTitleForms, titleMatches, variants } from "./arabic.js";
+import { significantTokens, normalizeText, seasonEpisodeLabel, looksAdult, tokenize } from "./title.js";
 import type { Candidate, Config, FiltersConfig, SearchQuery } from "./types.js";
 import { clamp, isVideoFile } from "./util.js";
+
+function queryTitleBases(query: SearchQuery): string[] {
+  const out: string[] = [];
+  const push = (value: string | undefined) => {
+    const trimmed = value?.trim();
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+  };
+  push(query.title);
+  for (const alt of query.altTitles ?? []) {
+    push(alt);
+    if (!query.adult) {
+      for (const form of originalTitleForms(alt)) push(form);
+    }
+    for (const variant of variants(alt)) push(variant);
+  }
+  for (const variant of variants(query.title)) push(variant);
+  if (!query.adult) {
+    for (const form of originalTitleForms(query.title)) push(form);
+  }
+  return out;
+}
 
 const SOURCE_TRUST: Record<string, number> = {
   yts: 0.04,
@@ -74,17 +96,32 @@ export interface ScoreResult {
  * than a missing result, so they are dropped early.
  */
 export function scoreCandidate(candidate: Candidate, query: SearchQuery): ScoreResult {
-  const titleTokens = significantTokens(query.title);
+  const bases = queryTitleBases(query);
+  // A title like "From" or "The" is made only of stopwords: score that base with raw tokens
+  // instead of letting it disappear (other aliases may still have significant tokens).
+  const baseTokenSets = bases
+    .map((base) => {
+      const tokens = significantTokens(base);
+      return tokens.length ? tokens : tokenize(base);
+    })
+    .filter((tokens) => tokens.length > 0);
+  const titleSignificant = significantTokens(query.title);
+  const stopwordOnlyTitle = titleSignificant.length === 0 && tokenize(query.title).length > 0;
+  const titleTokens = titleSignificant.length ? titleSignificant : tokenize(query.title);
   const extraTokens = (query.extraTerms ?? []).flatMap(significantTokens);
   const candidateText = [candidate.title, candidate.site, ...(candidate.performers ?? [])].filter(Boolean).join(" ");
   const candidateNormalized = normalizeText(candidateText);
-  const candidateTokens = new Set(significantTokens(candidateText));
+  const candidateTokens = new Set(tokenize(candidateText));
+  const arabicQuery = containsArabic(query.title) || (query.altTitles ?? []).some((title) => containsArabic(title));
 
-  if (!titleTokens.length) return { score: 0, coverage: 0, rejected: true, reason: "empty title" };
+  if (!baseTokenSets.length) return { score: 0, coverage: 0, rejected: true, reason: "empty title" };
 
-  let matched = 0;
-  for (const token of titleTokens) matched += tokenHit(token, candidateTokens);
-  let coverage = matched / titleTokens.length;
+  let coverage = 0;
+  for (const tokens of baseTokenSets) {
+    let matched = 0;
+    for (const token of tokens) matched += tokenHit(token, candidateTokens);
+    coverage = Math.max(coverage, matched / tokens.length);
+  }
 
   // Extra terms (performers/site) help, but must never dominate the title.
   let extraMatched = 0;
@@ -92,13 +129,33 @@ export function scoreCandidate(candidate: Candidate, query: SearchQuery): ScoreR
   const extraCoverage = extraTokens.length ? extraMatched / extraTokens.length : 0;
   coverage = clamp(coverage * 0.88 + extraCoverage * 0.12, 0, 1);
 
-  const wantedPhrase = normalizeText(query.title);
-  const exactPhrase = wantedPhrase.length >= 3 && candidateNormalized.includes(wantedPhrase);
+  const exactPhrase = bases.some((base) => {
+    const wantedPhrase = normalizeText(base);
+    return wantedPhrase.length >= 3 && candidateNormalized.includes(wantedPhrase);
+  });
   if (exactPhrase) coverage = Math.min(1, coverage + 0.12);
-  if (query.adult && candidate.adult) coverage = Math.min(1, coverage + 0.03);
+  if ((query.adult || query.includeAdult) && candidate.adult) coverage = Math.min(1, coverage + 0.03);
+  // Franco/Arabic spelling differences can leave token coverage low even when the release is the
+  // same work (e.g. "El Heiba" vs "Al Hayba"); the consonant skeleton decides those.
+  if (
+    !exactPhrase &&
+    coverage < 0.62 &&
+    !query.adult &&
+    (containsArabic(query.title) || Boolean(query.altTitles?.length)) &&
+    titleMatches(bases, candidate.title)
+  ) {
+    coverage = Math.max(coverage, 0.9);
+  }
 
   let score = coverage;
   if (exactPhrase) score += 0.08;
+
+  // Arabic/alternative-title queries and stopword-only titles ("From") must align with the
+  // start of one of the known title forms. Sharing one generic word anywhere in a longer release
+  // name ("How To Get To Heaven From Belfast") is not enough.
+  if ((arabicQuery || stopwordOnlyTitle) && !titleMatches(bases, candidate.title)) {
+    return { score, coverage, rejected: true, reason: "title mismatch" };
+  }
 
   // Year checks. A release with a different year is usually a remake or a
   // sequel, so reject it unless it is clearly the same title and we have no
@@ -108,7 +165,7 @@ export function scoreCandidate(candidate: Candidate, query: SearchQuery): ScoreR
     if (diff === 0) score += 0.08;
     else if (diff === 1) score -= 0.06;
     else if (diff >= 2) {
-      if (!exactPhrase) return { score, coverage, rejected: true, reason: "year mismatch" };
+      if (!exactPhrase || arabicQuery) return { score, coverage, rejected: true, reason: "year mismatch" };
       score -= 0.18;
     }
   }
@@ -198,14 +255,35 @@ export function rankCandidates(
   const minSize = (filters.minSizeMB ?? 0) * 1_000_000;
   const maxSize = (filters.maxSizeGB ?? 200) * 1_000_000_000;
   const order = filters.qualities ?? ["2160p", "1080p", "720p", "480p"];
-  const preferred = filters.languages ?? [];
+  const arabicAudio = query.arabicAudio === true;
+  const preferred = filters.languages?.length ? filters.languages : arabicAudio ? ["ar"] : [];
   // A release in the wrong language is useless even when cached, so this outweighs the cache bonus.
-  const languageBonus = (c: Candidate) => (preferred.length ? languageMatch(c.parsed, preferred) * 30 : 0);
+  const languageBonus = (c: Candidate) => {
+    if (!preferred.length) return 0;
+    const score = languageMatch(c.parsed, preferred) * 30;
+    // Arabic-subtitled releases are kept as a useful fallback below Arabic audio, not dropped.
+    return arabicAudio && isArabicSubtitlesOnly(c.title) ? Math.max(score, 18) : score;
+  };
 
   const scored: Candidate[] = [];
   for (const candidate of candidates) {
     // Never surface a result we cannot turn into a playable link.
     if (!candidateLooksPlayable(candidate)) continue;
+    // Adult releases stay out of ordinary movie/series searches unless the viewer explicitly
+    // opted into adult pools (`query.adult`).
+    if (
+      !query.adult &&
+      !query.includeAdult &&
+      (candidate.adult || candidate.parsed.adult || looksAdult(candidate.title))
+    )
+      continue;
+    if (arabicAudio && !isArabicSubtitlesOnly(candidate.title)) {
+      // Drop releases explicitly tagged with another audio language unless they carry Arabic
+      // subtitles. Untagged releases and multi-audio stay (Arabic movies are often untagged).
+      const languages = candidate.parsed.languages ?? [];
+      const hasArabic = languages.includes("ar");
+      if (languages.length > 0 && !hasArabic && candidate.parsed.multi !== true) continue;
+    }
     if (candidate.protocol === "torrent") {
       if (candidate.seeders !== undefined && candidate.seeders < (filters.minSeeders ?? 0)) continue;
       if (!candidate.infoHash && !candidate.magnet) continue;

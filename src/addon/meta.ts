@@ -1,16 +1,19 @@
 import type { AddonMeta, Candidate, Config, Logger, MediaType } from "../core/types.js";
 import type { HttpClient } from "../core/http.js";
 import { createCache, cacheKey } from "../core/cache.js";
-import { normalizeText } from "../core/title.js";
+import { containsArabic, isArabicCountry, isArabicLanguage } from "../core/arabic.js";
+import { looksAdult, normalizeText } from "../core/title.js";
 import { adultTagLine, detectAdultRelease } from "../core/adult-detect.js";
 import { formatBytes } from "../core/util.js";
 import { hosterLabel } from "../sources/hosters/index.js";
 import { fetchCinemetaMeta, searchCinemeta } from "../meta/cinemeta.js";
 import { fetchAnimeMeta, parseAnilistId } from "../meta/anilist.js";
+import { alternativeTitles } from "../meta/elcinema.js";
+import { resolveExternalId } from "../meta/external-id.js";
 import { posterQueryFor } from "../server/posters.js";
 import { buildAdultProviders } from "../sources/index.js";
 import { sceneToMeta } from "./catalog.js";
-import { unpackReleaseMeta } from "./ids.js";
+import { parseStremioId, unpackReleaseMeta } from "./ids.js";
 import { unpackWebScene } from "../sources/adult/tpdb.js";
 import { proxyAddonImage } from "../core/images.js";
 
@@ -23,18 +26,53 @@ export interface MetaDeps {
 
 const releaseMetaCache = createCache<AddonMeta | undefined>({ max: 200, ttlMs: 6 * 60 * 60_000 });
 
+function metaYear(meta: AddonMeta | undefined): number | undefined {
+  const match = (meta?.year ?? meta?.releaseInfo)?.match(/\b(19\d{2}|20\d{2})\b/);
+  return match?.[1] ? Number(match[1]) : undefined;
+}
+
+/**
+ * Warm the title bridges while the user is reading the detail page, so the stream request that
+ * follows finds alternative spellings already cached (series via TVDB first, movies via TMDB).
+ */
+function warmArabicTitles(config: Config, http: HttpClient, meta: AddonMeta | undefined): void {
+  if (!meta?.name) return;
+  if ((meta.genres ?? []).some((genre) => /^(?:adult|erotic|erotica)$/i.test(genre))) return;
+  if (looksAdult(meta.name)) return;
+  const year = metaYear(meta);
+  const imdbId = /^tt\d+$/i.test(meta.id) ? meta.id : undefined;
+  const arabicMeta = containsArabic(meta.name) || isArabicCountry(meta.country) || isArabicLanguage(meta.language);
+  void alternativeTitles(http, meta.name, {
+    type: meta.type,
+    ...(imdbId ? { imdbId } : {}),
+    ...(arabicMeta && meta.tmdbId ? { tmdbId: meta.tmdbId } : {}),
+    ...(year !== undefined ? { year } : {}),
+    ...(config.tmdb?.apiKey ? { tmdbApiKey: config.tmdb.apiKey } : {}),
+    ...(config.tvdb?.apiKey ? { tvdbApiKey: config.tvdb.apiKey } : {}),
+    ...(config.tvdb?.pin ? { tvdbPin: config.tvdb.pin } : {}),
+  }).catch(() => []);
+}
+
 /**
  * Cinemeta metadata for a mainstream release name, so a file-index detail page shows a real
  * synopsis, background art, genres, cast and rating instead of a bare file name. Looked up once per
  * title and cached for six hours; adult rows never reach here.
  */
-async function cinemetaForRelease(candidate: Candidate, deps: MetaDeps): Promise<AddonMeta | undefined> {
+async function cinemetaForRelease(
+  config: Config,
+  candidate: Candidate,
+  deps: MetaDeps,
+): Promise<AddonMeta | undefined> {
   const q = posterQueryFor(candidate.title);
   if (!q) return undefined;
   const key = cacheKey(["release-meta", q.type, q.title.toLowerCase(), q.year ?? 0]);
   return releaseMetaCache.getOrSet(key, 6 * 60 * 60_000, async () => {
     try {
-      const results = await searchCinemeta(deps.http, q.type, q.title, deps.signal);
+      const results = await searchCinemeta(deps.http, q.type, q.title, deps.signal, {
+        ...(config.tmdb?.apiKey ? { tmdbApiKey: config.tmdb.apiKey } : {}),
+        ...(config.tvdb?.apiKey ? { tvdbApiKey: config.tvdb.apiKey } : {}),
+        ...(config.tvdb?.pin ? { tvdbPin: config.tvdb.pin } : {}),
+      });
       const wanted = normalizeText(q.title);
       const best = results.find((result) => {
         const name = normalizeText(result.name);
@@ -44,7 +82,9 @@ async function cinemetaForRelease(candidate: Candidate, deps: MetaDeps): Promise
         return true;
       });
       if (!best) return undefined;
-      return await fetchCinemetaMeta(deps.http, q.type, best.id, deps.signal);
+      const meta = await fetchCinemetaMeta(deps.http, q.type, best.id, deps.signal);
+      warmArabicTitles(config, deps.http, meta);
+      return meta;
     } catch {
       return undefined;
     }
@@ -110,7 +150,7 @@ async function handleMetaInner(
     const candidate = unpackReleaseMeta(id);
     if (!candidate) return {};
     const isAdult = Boolean(candidate.adult || candidate.parsed.adult);
-    const extra = isAdult ? undefined : await cinemetaForRelease(candidate, deps);
+    const extra = isAdult ? undefined : await cinemetaForRelease(config, candidate, deps);
     const detection = isAdult ? detectAdultRelease(candidate.title) : undefined;
     const adultGenres = isAdult
       ? [
@@ -181,8 +221,21 @@ async function handleMetaInner(
     return meta ? { meta } : {};
   }
 
-  const meta = await fetchCinemetaMeta(deps.http, type, id, deps.signal);
-  return meta ? { meta } : {};
+  const { baseId } = parseStremioId(id);
+  if (baseId.startsWith("tt")) {
+    const meta = await fetchCinemetaMeta(deps.http, type, baseId, deps.signal);
+    warmArabicTitles(config, deps.http, meta);
+    return meta ? { meta } : {};
+  }
+  const resolved = await resolveExternalId(config, deps.http, type, baseId, {
+    ...(deps.signal ? { signal: deps.signal } : {}),
+    logger: deps.logger,
+  });
+  if (resolved.meta) {
+    warmArabicTitles(config, deps.http, resolved.meta);
+    return { meta: resolved.meta };
+  }
+  return {};
 }
 
 /** Meta handler that routes posters through the image proxy. */

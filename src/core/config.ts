@@ -12,12 +12,15 @@ import {
   type NewznabIndexerConfig,
   type PlaybackConfig,
   type EasynewsConfig,
+  type ArabP2PConfig,
   type ListCatalogConfig,
   type ListKeys,
   type ProwlarrConfig,
   type RssFeedConfig,
   type TorrentSourcesConfig,
   type TorznabIndexerConfig,
+  type TmdbConfig,
+  type TvdbConfig,
   type WebAdultConfig,
   type WebdavConfig,
 } from "./types.js";
@@ -69,7 +72,7 @@ export const DEFAULT_FILTERS: Required<FiltersConfig> = {
   languages: [],
   languagesOnly: false,
   requireCached: false,
-  cacheCheckTimeoutMs: 3000,
+  cacheCheckTimeoutMs: 1500,
 };
 
 /** Per-source candidate ceiling used when the visitor asks for unbounded results (0). */
@@ -80,8 +83,8 @@ export const DEFAULT_PLAYBACK: Required<PlaybackConfig> = {
   proxy: "auto",
   resolveTimeoutMs: 75000,
   p2pFallback: false,
-  prefetchNext: true,
-  autoCache: true,
+  prefetchNext: false,
+  autoCache: false,
   autoCacheLimit: 4,
 };
 
@@ -281,6 +284,26 @@ function normalizeEasynews(raw: unknown): EasynewsConfig | undefined {
   const username = cleanString(raw.username, 128);
   const password = cleanString(raw.password, 256);
   return username && password ? { username, password } : undefined;
+}
+
+function normalizeArabP2P(raw: unknown): ArabP2PConfig | undefined {
+  if (!isRecord(raw)) return undefined;
+  const username = cleanString(raw.username, 128);
+  const password = cleanString(raw.password, 256);
+  return username && password ? { username, password } : undefined;
+}
+
+function normalizeTmdb(raw: unknown): TmdbConfig | undefined {
+  if (!isRecord(raw)) return undefined;
+  const apiKey = cleanKey(raw.apiKey);
+  return apiKey ? { apiKey } : undefined;
+}
+
+function normalizeTvdb(raw: unknown): TvdbConfig | undefined {
+  if (!isRecord(raw)) return undefined;
+  const apiKey = cleanKey(raw.apiKey);
+  const pin = cleanKey(raw.pin);
+  return apiKey ? { apiKey, ...(pin ? { pin } : {}) } : undefined;
 }
 
 function normalizeProwlarr(raw: unknown): ProwlarrConfig | undefined {
@@ -609,6 +632,12 @@ export function normalizeConfig(raw: unknown): Config {
   if (prowlarr) config.prowlarr = prowlarr;
   const easynews = normalizeEasynews(input.easynews);
   if (easynews) config.easynews = easynews;
+  const arabp2p = normalizeArabP2P(input.arabp2p);
+  if (arabp2p) config.arabp2p = arabp2p;
+  const tmdb = normalizeTmdb(input.tmdb);
+  if (tmdb) config.tmdb = tmdb;
+  const tvdb = normalizeTvdb(input.tvdb);
+  if (tvdb) config.tvdb = tvdb;
   const lists = normalizeLists(input.lists);
   if (lists) config.lists = lists;
   const library = cleanBool(input.library);
@@ -623,6 +652,10 @@ export function normalizeConfig(raw: unknown): Config {
   if (files) config.files = files;
   const subtitles = cleanBool(input.subtitles);
   if (subtitles !== undefined) config.subtitles = subtitles;
+  const streamNameTemplate = cleanString(input.streamNameTemplate, 12_000);
+  if (streamNameTemplate) config.streamNameTemplate = streamNameTemplate;
+  const streamDescriptionTemplate = cleanString(input.streamDescriptionTemplate, 20_000);
+  if (streamDescriptionTemplate) config.streamDescriptionTemplate = streamDescriptionTemplate;
   return config;
 }
 
@@ -655,7 +688,7 @@ export function encodeConfig(config: Config): string {
 
 export function decodeConfig(encoded: string): Config {
   if (!encoded || encoded === "default") return normalizeConfig({});
-  if (encoded.length > 16_384) throw new ConfigError("Configuration is too large");
+  if (encoded.length > 65_536) throw new ConfigError("Configuration is too large");
   if (isProfileSegment(encoded)) {
     const sealed = profileSealed(encoded);
     if (!sealed) throw new ConfigError("This saved profile does not exist on this server");
@@ -696,6 +729,9 @@ export function diffFromDefaults(config: Config): Record<string, unknown> {
   if (config.torznab?.length) out.torznab = config.torznab.map((n) => n.name);
   if (config.prowlarr) out.prowlarr = true;
   if (config.easynews) out.easynews = true;
+  if (config.arabp2p) out.arabp2p = true;
+  if (config.tmdb?.apiKey) out.tmdb = true;
+  if (config.tvdb?.apiKey) out.tvdb = true;
   if (config.anime?.enabled === false) out.anime = false;
   if (config.adult?.tpdb) out.tpdb = true;
   if (config.adult?.fansdb) out.fansdb = true;
@@ -727,6 +763,9 @@ export interface ServerEnv {
   PROWLARR_KEY?: string;
   EASYNEWS_USERNAME?: string;
   EASYNEWS_PASSWORD?: string;
+  TMDB_API_KEY?: string;
+  TVDB_API_KEY?: string;
+  TVDB_PIN?: string;
   TRAKT_CLIENT_ID?: string;
   MDBLIST_KEY?: string;
   NZB_INDEXERS?: string;
@@ -787,6 +826,10 @@ export function configFromEnv(env: ServerEnv = process.env as ServerEnv): Config
   }
   if (env.EASYNEWS_USERNAME && env.EASYNEWS_PASSWORD) {
     raw.easynews = { username: env.EASYNEWS_USERNAME, password: env.EASYNEWS_PASSWORD };
+  }
+  if (env.TMDB_API_KEY) raw.tmdb = { apiKey: env.TMDB_API_KEY };
+  if (env.TVDB_API_KEY) {
+    raw.tvdb = { apiKey: env.TVDB_API_KEY, ...(env.TVDB_PIN ? { pin: env.TVDB_PIN } : {}) };
   }
   if (env.NZB_INDEXERS) {
     try {
@@ -889,6 +932,9 @@ export function withoutCredentials(config: Config): Config {
   delete out.torznab;
   delete out.prowlarr;
   delete out.easynews;
+  delete out.arabp2p;
+  delete out.tmdb;
+  delete out.tvdb;
   delete out.listKeys;
   if (config.adult) {
     const adult = { ...config.adult };
@@ -919,6 +965,9 @@ export function removeServerCredentials(config: Config, server: Config): Config 
       ...(server.torznab ?? []).map((i) => i.key),
       server.prowlarr?.key,
       server.easynews?.password,
+      server.tmdb?.apiKey,
+      server.tvdb?.apiKey,
+      server.tvdb?.pin,
       server.listKeys?.trakt,
       server.listKeys?.mdblist,
       server.adult?.tpdb,
@@ -943,6 +992,9 @@ export function removeServerCredentials(config: Config, server: Config): Config 
   if (config.torznab) out.torznab = config.torznab.filter((i) => !serverKeys.has(i.key));
   if (config.prowlarr && serverKeys.has(config.prowlarr.key)) delete out.prowlarr;
   if (config.easynews && serverKeys.has(config.easynews.password)) delete out.easynews;
+  if (config.tmdb?.apiKey && serverKeys.has(config.tmdb.apiKey)) delete out.tmdb;
+  if (config.tvdb?.apiKey && serverKeys.has(config.tvdb.apiKey)) delete out.tvdb;
+  else if (config.tvdb?.pin && serverKeys.has(config.tvdb.pin)) delete out.tvdb;
   if (config.listKeys) {
     const keys = { ...config.listKeys };
     if (keys.trakt && serverKeys.has(keys.trakt)) delete keys.trakt;
@@ -1009,6 +1061,8 @@ export function effectiveConfig(config: Config, envConfig: Config): Config {
   if (!merged.torznab?.length && envConfig.torznab?.length) merged.torznab = envConfig.torznab;
   if (!merged.prowlarr && envConfig.prowlarr) merged.prowlarr = envConfig.prowlarr;
   if (!merged.easynews && envConfig.easynews) merged.easynews = envConfig.easynews;
+  if (!merged.tmdb && envConfig.tmdb) merged.tmdb = envConfig.tmdb;
+  if (!merged.tvdb && envConfig.tvdb) merged.tvdb = envConfig.tvdb;
   if (envConfig.listKeys) merged.listKeys = { ...envConfig.listKeys, ...(merged.listKeys ?? {}) };
   if (!merged.anime && envConfig.anime) merged.anime = envConfig.anime;
   if (!merged.files && envConfig.files) merged.files = envConfig.files;

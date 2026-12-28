@@ -1,5 +1,6 @@
 import type { Config } from "../core/types.js";
 import { apibaySource } from "./torrent/apibay.js";
+import { arabp2pSource } from "./torrent/arabp2p.js";
 import { bitsearchSource } from "./torrent/bitsearch.js";
 import { archiveSource } from "./torrent/archive.js";
 import { eztvSource } from "./torrent/eztv.js";
@@ -33,16 +34,17 @@ export function buildSources(config: Config): Source[] {
   for (const indexer of config.torznab ?? []) {
     sources.push(createTorznabSource(indexer));
   }
-  // NZB results are only playable through a Usenet-capable debrid account (TorBox or Offcloud).
-  // Without one, do not spend a request and timeout budget querying Newznab aggregators such as
-  // nzb.life just to drop every result later.
-  const usenetDebrid = Boolean(config.debrid?.torbox || config.debrid?.offcloud);
+  // NZB results are only playable through a Usenet-capable debrid account (TorBox or Offcloud)
+  // or the direct Easynews NNTP backend. Without one, do not spend a request and timeout budget
+  // querying Newznab aggregators such as nzb.life just to drop every result later.
+  const usenetDebrid = Boolean(config.debrid?.torbox || config.debrid?.offcloud || config.easynews);
   if (usenetDebrid) {
     for (const indexer of config.newznab ?? []) {
       sources.push(createNewznabSource(indexer));
     }
   }
   if (config.prowlarr) sources.push(createProwlarrSource(config.prowlarr));
+  if (config.arabp2p) sources.push(arabp2pSource);
   if (config.easynews) sources.push(easynewsSource);
   sources.push(...fileSources(config));
   // Mainstream file-host releases from the local index (only with a debrid account).

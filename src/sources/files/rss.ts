@@ -1,9 +1,11 @@
 import { XMLParser } from "fast-xml-parser";
 import type { Candidate, RssFeedConfig, SearchQuery } from "../../core/types.js";
 import { parseReleaseName, queryMatches } from "../../core/title.js";
+import { titleMatches as arabicTitleMatches } from "../../core/arabic.js";
 import { decodeHtmlEntities, isVideoFile, truncate } from "../../core/util.js";
 import { hosterIdForUrl, hosterLabel, extractHosterLinks } from "../hosters/index.js";
 import { htmlToText } from "../hosters/scrape.js";
+import { queryTitles } from "../torrent/common.js";
 import type { Source, SourceContext } from "../types.js";
 
 const xmlParser = new XMLParser({
@@ -116,7 +118,8 @@ export function itemText(item: FeedItem): string {
 }
 
 export function titleMatches(item: FeedItem, query: SearchQuery): boolean {
-  return queryMatches(query.title, [item.title]);
+  const bases = queryTitles(query, 4);
+  return bases.some((base) => queryMatches(base, [item.title])) || arabicTitleMatches(bases, item.title);
 }
 
 /**
@@ -172,7 +175,7 @@ export function createRssSource(feed: RssFeedConfig): Source {
     protocol: "web",
     adultOnly: feed.adult === true,
     supports(query) {
-      if (feed.adult && !query.adult) return false;
+      if (feed.adult && !query.adult && !query.includeAdult) return false;
       return Boolean(query.title);
     },
     async search(query: SearchQuery, ctx: SourceContext, limit: number): Promise<Candidate[]> {

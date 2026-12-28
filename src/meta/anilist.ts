@@ -284,6 +284,25 @@ export async function fetchAnimeMeta(
   });
 }
 
+const MAL_QUERY = `
+  query QuantumAnimeMetaByMal($id: Int) {
+    Media(idMal: $id, type: ANIME) { ${MEDIA_FIELDS} }
+  }
+`;
+
+/** Anime metadata for another addon's `mal:<id>` catalog ids. */
+export async function fetchAnimeMetaByMal(
+  http: HttpClient,
+  id: number,
+  signal?: AbortSignal,
+): Promise<AddonMeta | undefined> {
+  if (!Number.isFinite(id) || id <= 0) return undefined;
+  return metaCache.getOrSet(cacheKey(["anilist-mal", id]), META_TTL, async () => {
+    const response = await query(http, { query: MAL_QUERY, variables: { id } }, signal);
+    return response?.data?.Media ? toMeta(response.data.Media) : undefined;
+  });
+}
+
 export function parseAnilistId(id: string): { id: number; season?: number; episode?: number } | undefined {
   if (!id.startsWith("anilist:")) return undefined;
   const parts = id.split(":");

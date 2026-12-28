@@ -1,5 +1,9 @@
 import type { AddonMeta, MediaType } from "../core/types.js";
 import type { HttpClient } from "../core/http.js";
+import { containsArabic, originalTitleForms, variants } from "../core/arabic.js";
+import { elcinemaNames } from "./elcinema.js";
+import { tmdbSearchTitles } from "./tmdb.js";
+import { tvdbSearchTitles } from "./tvdb.js";
 
 const BASE = "https://v3-cinemeta.strem.io";
 
@@ -18,6 +22,9 @@ export interface CinemetaMeta {
   runtime?: string;
   genres?: string[];
   genre?: string[];
+  country?: string | string[];
+  language?: string;
+  moviedb_id?: number;
   imdbRating?: string;
   website?: string;
   cast?: string[];
@@ -44,6 +51,11 @@ function toMeta(meta: CinemetaMeta): AddonMeta {
   const type: MediaType = meta.type === "series" ? "series" : "movie";
   const id = meta.id ?? meta.imdb_id ?? "";
   const genres = meta.genres ?? meta.genre;
+  const country = Array.isArray(meta.country)
+    ? meta.country.filter((value) => typeof value === "string" && value.trim()).join(", ")
+    : meta.country?.trim();
+  const language = meta.language?.trim();
+  const tmdbId = typeof meta.moviedb_id === "number" && meta.moviedb_id > 0 ? meta.moviedb_id : undefined;
   const trailers =
     meta.trailerStreams ??
     (meta.trailers ?? [])
@@ -65,6 +77,9 @@ function toMeta(meta: CinemetaMeta): AddonMeta {
     ...(meta.year ? { year: meta.year } : {}),
     ...(meta.runtime ? { runtime: meta.runtime } : {}),
     ...(genres?.length ? { genres } : {}),
+    ...(country ? { country } : {}),
+    ...(language ? { language } : {}),
+    ...(tmdbId ? { tmdbId } : {}),
     ...(meta.website ? { website: meta.website } : {}),
     ...(meta.imdbRating ? { imdbRating: meta.imdbRating } : {}),
     ...(meta.cast?.length ? { cast: meta.cast.slice(0, 12) } : {}),
@@ -132,13 +147,111 @@ async function catalog(
   }
 }
 
+export interface CinemetaSearchOptions {
+  tmdbApiKey?: string;
+  tvdbApiKey?: string;
+  tvdbPin?: string;
+}
+
 export async function searchCinemeta(
   http: HttpClient,
   type: MediaType,
   query: string,
   signal?: AbortSignal,
+  options: CinemetaSearchOptions = {},
 ): Promise<AddonMeta[]> {
-  return catalog(http, type, "top", `search=${encodeURIComponent(query)}`, signal);
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+  const queries: string[] = [];
+  const push = (value: string | undefined) => {
+    const candidate = value?.trim();
+    if (!candidate || queries.length >= 5) return;
+    if (!queries.some((existing) => existing.toLowerCase() === candidate.toLowerCase())) queries.push(candidate);
+  };
+  // Catalog rows often carry a subtitle (`طالع نازل: الحب اللي كان`); the bridged metadata lookup
+  // must try the short title first, because a fuzzy search on the full subtitle can land on a
+  // different show ("Up and Down") while the base title resolves the right one.
+  const forms = originalTitleForms(trimmed);
+  const orderedForms = forms.length > 1 ? [...forms.slice(1), trimmed] : [trimmed];
+  for (const form of orderedForms) push(form);
+  if (containsArabic(trimmed)) {
+    // Cinemeta indexes Arabic works under Latin/Franco names or English translations. Series use
+    // TheTVDB first (better English titles), movies use TMDB first; TMDB is the series fallback
+    // and elCinema is only queried when the primary source returns no usable name.
+    const lookupOptions = { ...(signal ? { signal } : {}) };
+    const isDistinct = (name: string, compare: string) =>
+      Boolean(name.trim()) && name.trim().toLowerCase() !== compare.trim().toLowerCase();
+    const lookupTmdb = (form: string) =>
+      tmdbSearchTitles(http, form, {
+        type,
+        ...lookupOptions,
+        waitMs: 900,
+        ...(options.tmdbApiKey ? { apiKey: options.tmdbApiKey } : {}),
+      });
+    const lookupTvdb = (form: string) =>
+      tvdbSearchTitles(http, form, {
+        type,
+        ...lookupOptions,
+        waitMs: 900,
+        ...(options.tvdbApiKey ? { apiKey: options.tvdbApiKey } : {}),
+        ...(options.tvdbPin ? { pin: options.tvdbPin } : {}),
+      });
+    let names: string[] = [];
+    for (const form of orderedForms) {
+      let found: string[] = [];
+      if (type === "series") {
+        found = await lookupTvdb(form);
+        if (!found.some((name) => isDistinct(name, form))) found = await lookupTmdb(form);
+      } else {
+        found = await lookupTmdb(form);
+      }
+      if (found.some((name) => isDistinct(name, form))) {
+        names = found;
+        break;
+      }
+      if (!names.length) names = found;
+    }
+    const hasNames = names.some((name) => orderedForms.some((form) => isDistinct(name, form)));
+    let elNames: string[] = [];
+    if (!hasNames) {
+      for (const form of orderedForms) {
+        const found = await elcinemaNames(http, form, { ...lookupOptions, waitMs: 900 });
+        if (found.some((name) => isDistinct(name, form))) {
+          elNames = found;
+          break;
+        }
+        if (!elNames.length) elNames = found;
+      }
+    }
+    for (const name of names) {
+      push(name);
+      if (name.includes("-")) push(name.replace(/-/g, " "));
+    }
+    for (const name of elNames) {
+      push(name);
+      if (name.includes("-")) push(name.replace(/-/g, " "));
+    }
+    for (const form of orderedForms) {
+      for (const variant of variants(form).slice(1)) push(variant);
+    }
+  }
+  if (queries.length === 1 && queries[0]) {
+    return catalog(http, type, "top", `search=${encodeURIComponent(queries[0])}`, signal);
+  }
+  const settled = await Promise.allSettled(
+    queries.map((value) => catalog(http, type, "top", `search=${encodeURIComponent(value)}`, signal)),
+  );
+  const out: AddonMeta[] = [];
+  const seen = new Set<string>();
+  for (const result of settled) {
+    if (result.status !== "fulfilled") continue;
+    for (const meta of result.value) {
+      if (!meta.id || seen.has(meta.id)) continue;
+      seen.add(meta.id);
+      out.push(meta);
+    }
+  }
+  return out;
 }
 
 export async function topCinemeta(http: HttpClient, type: MediaType, signal?: AbortSignal): Promise<AddonMeta[]> {

@@ -10,15 +10,27 @@ export interface ParsedStremioId {
 
 export function parseStremioId(id: string): ParsedStremioId {
   if (id.startsWith("quantum:")) return { baseId: id };
+  // Older catalog saves use `<id>_s1e2`; standard Stremio episodes use `<id>:<season>:<episode>`.
+  const underscore = id.match(/^(.*?)_s(\d{1,3})e(\d{1,4})$/i);
+  if (underscore?.[1]) {
+    return {
+      baseId: underscore[1],
+      season: Number(underscore[2]),
+      episode: Number(underscore[3]),
+    };
+  }
   const parts = id.split(":");
-  const baseId = parts[0] ?? id;
-  const season = parts[1] !== undefined ? Number(parts[1]) : undefined;
-  const episode = parts[2] !== undefined ? Number(parts[2]) : undefined;
-  return {
-    baseId,
-    ...(Number.isFinite(season) ? { season } : {}),
-    ...(Number.isFinite(episode) ? { episode } : {}),
-  };
+  // Only strip the last two segments when they are a numeric season/episode pair. Custom addon
+  // ids often contain colons themselves (e.g. `tmdb:307825`, `arabcity:...`), so the old
+  // `parts[0]` base id dropped their real identifier.
+  if (parts.length >= 3 && /^\d+$/.test(parts[parts.length - 1] ?? "") && /^\d+$/.test(parts[parts.length - 2] ?? "")) {
+    return {
+      baseId: parts.slice(0, -2).join(":"),
+      season: Number(parts[parts.length - 2]),
+      episode: Number(parts[parts.length - 1]),
+    };
+  }
+  return { baseId: id };
 }
 
 export function isAdultId(id: string): boolean {
