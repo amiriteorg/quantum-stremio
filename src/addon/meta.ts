@@ -8,6 +8,7 @@ import { hosterLabel } from "../sources/hosters/index.js";
 import { fetchCinemetaMeta, searchCinemeta } from "../meta/cinemeta.js";
 import { fetchAnimeMeta, parseAnilistId } from "../meta/anilist.js";
 import { posterQueryFor } from "../server/posters.js";
+import { findAdultArt } from "../server/adult-art.js";
 import { buildAdultProviders } from "../sources/index.js";
 import { sceneToMeta } from "./catalog.js";
 import { unpackReleaseMeta } from "./ids.js";
@@ -111,19 +112,28 @@ async function handleMetaInner(
     if (!candidate) return {};
     const isAdult = Boolean(candidate.adult || candidate.parsed.adult);
     const extra = isAdult ? undefined : await cinemetaForRelease(candidate, deps);
+    const art =
+      isAdult && (!candidate.poster || !candidate.background || !candidate.performers?.length)
+        ? await findAdultArt(config, deps.http, deps.logger, candidate.title, deps.signal)
+        : undefined;
     const detection = isAdult ? detectAdultRelease(candidate.title) : undefined;
+    const performerList = candidate.performers?.length ? candidate.performers : art?.performers;
+    const tagList = candidate.tags?.length ? candidate.tags : art?.tags;
+    const siteName = candidate.site ?? art?.site;
     const adultGenres = isAdult
       ? [
           ...new Set([
             "Adult",
+            ...(siteName ? [siteName] : []),
             ...(detection?.studio ? [detection.studio] : []),
-            ...(candidate.tags ?? []),
+            ...(tagList ?? []),
             ...(detection?.tags ?? []),
           ]),
         ].slice(0, 6)
       : [];
     const adultDescription = isAdult
       ? (candidate.description ??
+        art?.description ??
         [
           adultTagLine(detection ?? { tags: [] }),
           candidate.parsed.quality,
@@ -133,13 +143,15 @@ async function handleMetaInner(
           .filter(Boolean)
           .join(" · "))
       : "";
+    const poster = candidate.poster ?? art?.poster ?? extra?.poster;
+    const background = candidate.background ?? art?.background ?? extra?.background;
     return {
       meta: {
         id,
         type: "movie",
         name: candidate.title,
-        ...((candidate.poster ?? extra?.poster) ? { poster: candidate.poster ?? extra?.poster } : {}),
-        ...(extra?.background ? { background: extra.background } : {}),
+        ...(poster ? { poster } : {}),
+        ...(background ? { background } : {}),
         ...(extra?.logo ? { logo: extra.logo } : {}),
         ...(isAdult
           ? adultDescription
@@ -152,7 +164,13 @@ async function handleMetaInner(
         ...((candidate.parsed.quality ?? extra?.releaseInfo)
           ? { releaseInfo: candidate.parsed.quality ?? extra?.releaseInfo }
           : {}),
-        ...(candidate.year ? { year: String(candidate.year) } : extra?.year ? { year: extra.year } : {}),
+        ...(candidate.year
+          ? { year: String(candidate.year) }
+          : art?.year
+            ? { year: String(art.year) }
+            : extra?.year
+              ? { year: extra.year }
+              : {}),
         ...(extra?.genres?.length
           ? { genres: extra.genres }
           : isAdult
@@ -160,11 +178,7 @@ async function handleMetaInner(
             : candidate.tags?.length
               ? { genres: candidate.tags.slice(0, 5) }
               : {}),
-        ...(extra?.cast?.length
-          ? { cast: extra.cast }
-          : candidate.performers?.length
-            ? { cast: candidate.performers }
-            : {}),
+        ...(extra?.cast?.length ? { cast: extra.cast } : performerList?.length ? { cast: performerList } : {}),
         ...(extra?.imdbRating ? { imdbRating: extra.imdbRating } : {}),
         ...(extra?.trailerStreams?.length ? { trailerStreams: extra.trailerStreams } : {}),
         ...(candidate.webUrl ? { website: candidate.webUrl } : extra?.website ? { website: extra.website } : {}),

@@ -16,6 +16,7 @@ import {
 } from "../core/config.js";
 import type { HttpClient } from "../core/http.js";
 import { imageProxyUrl, previewProxyUrl } from "../core/images.js";
+import { adultPosterRoute } from "./adult-art.js";
 import { LANGUAGES, isLanguageCode, languageBadge } from "../core/languages.js";
 import { detectAdultRelease, titleHasPhrase } from "../core/adult-detect.js";
 import { seal, shortHash } from "../core/tokens.js";
@@ -685,7 +686,7 @@ function posterForInternalItem(base: string, item: InternalItem): string | undef
     const proxied = imageProxyUrl(base, c.poster);
     if (proxied) return proxied;
   }
-  if (item.isAdult) return undefined;
+  if (item.isAdult) return adultPosterRoute(base, item.displayTitle);
   if (looksMainstream(item.displayTitle)) return posterRoute(base, item.displayTitle);
   return undefined;
 }

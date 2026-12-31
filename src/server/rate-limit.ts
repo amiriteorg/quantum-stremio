@@ -41,7 +41,8 @@ export function rateGroupFor(method: string, path: string): RateGroup | undefine
   )
     return undefined;
   // Posters and previews load many per results page: they share the image budget, not search's.
-  if (p.startsWith("/img/") || p === "/files/poster" || p.startsWith("/files/preview/")) return "image";
+  if (p.startsWith("/img/") || p === "/files/poster" || p === "/files/adult-poster" || p.startsWith("/files/preview/"))
+    return "image";
   if (p === "/api/keys/check") return "check";
   if (/^\/(?:[^/]+\/)?(?:p|d|x|l)\/[^/]+$/.test(p)) return "play";
   if (p === "/files" || p.startsWith("/files/") || p.startsWith("/api/") || p === "/opensearch.xml")

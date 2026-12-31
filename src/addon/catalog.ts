@@ -20,6 +20,7 @@ import {
 } from "../sources/files/index.js";
 import { looksMainstream } from "../sources/files/safety.js";
 import { posterQueryFor } from "../server/posters.js";
+import { adultPosterRoute, findAdultArt } from "../server/adult-art.js";
 import { archiveSource } from "../sources/torrent/archive.js";
 import { runSearch } from "../pipeline/search.js";
 import { previewProxyUrl, proxyAddonImage } from "../core/images.js";
@@ -152,47 +153,31 @@ async function enrichAdultCandidates(
   deps: CatalogDeps,
   max = 8,
 ): Promise<Candidate[]> {
-  const providers = metadataProviders(config);
   const missing = candidates.filter((candidate) => !candidate.poster).slice(0, max);
-  if (!providers.length || !missing.length) return candidates;
-  const ctx = {
-    config,
-    http: deps.http,
-    logger: deps.logger,
-    baseUrl: deps.baseUrl,
-    ...(deps.signal ? { signal: deps.signal } : {}),
-  };
+  if (!missing.length) return candidates;
   const settled = await Promise.allSettled(
     missing.map(async (candidate) => {
-      for (const provider of providers) {
-        try {
-          const scenes = await provider.search(candidate.title, ctx, 1);
-          const scene = scenes.find((entry) => entry.poster);
-          if (scene) return { key: candidate.key, scene };
-        } catch (error) {
-          deps.logger.debug({ err: String(error), provider: provider.id }, "adult index enrichment failed");
-        }
-      }
-      return undefined;
+      const art = await findAdultArt(config, deps.http, deps.logger, candidate.title, deps.signal);
+      return art ? { key: candidate.key, art } : undefined;
     }),
   );
-  const byKey = new Map<string, AdultScene>();
+  const byKey = new Map<string, Awaited<ReturnType<typeof findAdultArt>>>();
   for (const result of settled) {
-    if (result.status === "fulfilled" && result.value) byKey.set(result.value.key, result.value.scene);
+    if (result.status === "fulfilled" && result.value) byKey.set(result.value.key, result.value.art);
   }
   if (!byKey.size) return candidates;
   return candidates.map((candidate) => {
-    const scene = byKey.get(candidate.key);
-    if (!scene) return candidate;
+    const art = byKey.get(candidate.key);
+    if (!art) return candidate;
     return {
       ...candidate,
-      ...(scene.poster ? { poster: scene.poster } : {}),
-      ...(scene.background ? { background: scene.background } : {}),
-      ...(scene.description ? { description: scene.description } : {}),
-      ...(scene.year ? { year: scene.year } : {}),
-      performers: scene.performers,
-      ...(scene.site ? { site: scene.site } : {}),
-      tags: scene.tags,
+      poster: art.poster,
+      ...(art.background ? { background: art.background } : {}),
+      ...(art.description ? { description: art.description } : {}),
+      ...(art.year ? { year: art.year } : {}),
+      ...(art.performers?.length ? { performers: art.performers } : {}),
+      ...(art.site ? { site: art.site } : {}),
+      ...(art.tags?.length ? { tags: art.tags } : {}),
     };
   });
 }
@@ -245,6 +230,7 @@ function candidateToMeta(candidate: Candidate, adult = candidate.adult === true)
     type: "movie",
     name: candidate.title,
     ...(candidate.poster ? { poster: candidate.poster } : {}),
+    ...(candidate.background ? { background: candidate.background } : {}),
     ...(description ? { description: truncate(description, 700) } : {}),
     ...(candidate.year ? { year: String(candidate.year) } : {}),
     ...(candidate.performers?.length ? { cast: candidate.performers } : {}),
@@ -405,15 +391,21 @@ async function handleCatalogInner(
       deps.logger.debug({ err: String(error), catalog: id }, "torrent search catalog failed");
       return { metas: [] };
     }
-    const rows = candidates
+    const baseRows = candidates
       .filter((candidate) => candidate.protocol === "torrent" || candidate.protocol === "nzb")
       .slice(skip, skip + 60);
+    const rows = adult ? await enrichAdultCandidates(baseRows, config, deps, 12) : baseRows;
     return {
       metas: rows.map((candidate) => ({
         id: packReleaseMeta(adult && !candidate.adult ? { ...candidate, adult: true } : candidate),
         type: "movie",
         name: candidate.title,
-        ...(candidate.poster ? { poster: candidate.poster } : {}),
+        ...(candidate.poster
+          ? { poster: candidate.poster }
+          : adult
+            ? { poster: adultPosterRoute(deps.baseUrl, candidate.title) }
+            : {}),
+        ...(candidate.background ? { background: candidate.background } : {}),
         ...(candidate.parsed.quality ? { releaseInfo: candidate.parsed.quality } : {}),
         genres: adult
           ? ["Adult", ...(candidate.sourceLabel ? [candidate.sourceLabel] : []), ...(candidate.tags?.slice(0, 2) ?? [])]
@@ -686,8 +678,18 @@ async function handleCatalogInner(
             ...(deps.signal ? { signal: deps.signal } : {}),
           },
         );
-        for (const candidate of candidates) {
+        const enriched = await enrichAdultCandidates(
+          candidates.filter(
+            (candidate) => candidate.adult && (candidate.protocol === "torrent" || candidate.protocol === "nzb"),
+          ),
+          config,
+          deps,
+          12,
+        );
+        const byKey = new Map(enriched.map((candidate) => [candidate.key, candidate]));
+        for (const listed of candidates) {
           if (metas.length >= 25) break;
+          const candidate = byKey.get(listed.key) ?? listed;
           if (!candidate.adult) continue;
           const packed =
             candidate.protocol === "web" && candidate.metadataId?.startsWith("quantum:w:")
@@ -697,7 +699,8 @@ async function handleCatalogInner(
             id: packed,
             type: "movie",
             name: candidate.title,
-            ...(candidate.poster ? { poster: candidate.poster } : {}),
+            poster: candidate.poster ?? adultPosterRoute(deps.baseUrl, candidate.title),
+            ...(candidate.background ? { background: candidate.background } : {}),
             ...(candidate.protocol === "web" ? { genres: ["Stream"] } : {}),
             ...(candidate.parsed.quality ? { releaseInfo: candidate.parsed.quality } : {}),
           };

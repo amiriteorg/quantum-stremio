@@ -31,7 +31,7 @@ export function routeKind(path: string): RouteKind | undefined {
   if (/(?:^|\/)manifest\.json$/.test(p)) return "manifest";
   if (/^\/(?:[^/]+\/)?(?:p|d|x|l)\/[^/]+$/.test(p)) return "play";
   if (p.startsWith("/files/preview/")) return "preview";
-  if (p.startsWith("/img/") || p === "/files/poster") return "image";
+  if (p.startsWith("/img/") || p === "/files/poster" || p === "/files/adult-poster") return "image";
   if (p === "/files" || p.startsWith("/files/") || p.startsWith("/api/files")) return "files";
   if (p.startsWith("/api/")) return "api";
   return "page";

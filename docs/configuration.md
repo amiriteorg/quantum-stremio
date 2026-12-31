@@ -187,6 +187,11 @@ torrents plus direct site search; `Quantum · Adult new` lists recent scenes; `Q
 browses the full local file-host index with its own resolution and hoster filters. Web scenes are
 resolved with `yt-dlp` on playback and proxied with the right `Referer`.
 
+Adult **torrent and NZB** rows also get scene art: release names are matched against the configured
+metadata providers (ThePornDB/StashDB/FansDB) and, when no key is set, against the keyless PornDD
+catalog; missing covers are resolved lazily through `/files/adult-poster` and fall back to the
+neutral 18+ cover. Collection pages (PWA) use the same route.
+
 | Field | Type | Notes |
 | --- | --- | --- |
 | `adult.enabled` | boolean | Explicit opt-in / opt-out. |

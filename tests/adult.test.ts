@@ -1325,3 +1325,115 @@ test("creator platforms and more studios are detected and offered in the pickers
     assert.ok(studios.includes(name), `studio picker offers ${name}`);
   }
 });
+
+function artHttp(handler: (url: string, opts?: HttpOptions) => unknown): HttpClient {
+  return {
+    json: async <T>(url: string, opts?: HttpOptions): Promise<T> => {
+      const result = handler(url, opts);
+      if (typeof result === "string") throw new Error(`unexpected text JSON request: ${url}`);
+      return result as T;
+    },
+    text: async (url: string) => ({
+      status: 200,
+      headers: new Headers(),
+      body: typeof handler(url) === "string" ? (handler(url) as string) : JSON.stringify(handler(url) ?? {}),
+      url,
+    }),
+    buffer: async () => ({ data: Buffer.from(""), headers: new Headers(), status: 200 }),
+    raw: async (url: string) => {
+      const result = handler(url);
+      return new Response(typeof result === "string" ? result : JSON.stringify(result ?? {}), { status: 200 });
+    },
+  };
+}
+
+test("adult torrents and NZBs get Scene cover art from metadata providers", async () => {
+  const { handleCatalog } = await import("../src/addon/catalog.js");
+  const { handleMeta } = await import("../src/addon/meta.js");
+  const { resetAdultArtCache } = await import("../src/server/adult-art.js");
+  resetAdultArtCache();
+  const scene = { ...tpdbScene, title: "Brazzers Exxtra Melissa", image: "https://img.example/poster.jpg" };
+  const xml = `<?xml version="1.0"?>
+<rss version="2.0"><channel><item>
+  <title>Brazzers.Exxtra.Melissa.XXX.1080p.WEB-DL.x264-GRP</title>
+  <guid>nzb-adult-1</guid>
+  <link>https://nzb.life/get/nzb-adult-1</link>
+  <category>5000</category>
+  <size>1500000000</size>
+</item></channel></rss>`;
+  const http = artHttp((url) => {
+    if (url.includes("apibay.org")) {
+      return [
+        {
+          id: "1",
+          name: "Brazzers.Exxtra.Melissa.1080p.WEB-DL.x264-GRP",
+          info_hash: "a".repeat(40),
+          seeders: "50",
+          size: "1500000000",
+          category: "505",
+        },
+      ];
+    }
+    if (url.includes("nzb.life")) return xml;
+    if (url.includes("torbox.app")) return { success: true, data: [] };
+    if (url.includes("api.theporndb.net")) return { data: [scene] };
+    return {};
+  });
+  const config = normalizeConfig({
+    adult: { enabled: true, tpdb: "KEY", web: { enabled: false } },
+    debrid: { torbox: "TB" },
+    newznab: [{ name: "nzb.life", url: "https://nzb.life/api", key: "NZB", categories: [2000, 5000] }],
+    torrent: {
+      apibay: true,
+      knaben: false,
+      torrentscsv: false,
+      bitsearch: false,
+      yts: false,
+      eztv: false,
+      nyaa: false,
+      archive: false,
+    },
+    files: { enabled: false },
+  });
+  const deps = { http, logger, baseUrl: "https://qntm.sh" };
+  const page = await handleCatalog(config, "movie", "quantum-adult-torrents", { search: "Brazzers" }, deps);
+  assert.ok(page.metas.length >= 2, "both the torrent and the NZB row are listed");
+  for (const meta of page.metas) {
+    assert.equal(meta.behaviorHints?.adult, true);
+    assert.match(String(meta.poster), /^https:\/\/qntm\.sh\/img\//, "scene poster is proxied");
+    assert.ok(!String(meta.poster).endsWith("/assets/adult-cover.png"));
+    assert.match(String(meta.background), /^https:\/\/qntm\.sh\/img\//);
+  }
+  assert.ok(page.metas.some((meta) => meta.name.includes("Exxtra") && meta.id));
+  const torrentMeta = page.metas.find((meta) => meta.name.includes("1080p.WEB-DL.x264")) ?? page.metas[0]!;
+  const detail = await handleMeta(config, "movie", torrentMeta.id, deps);
+  assert.match(String(detail.meta?.poster), /^https:\/\/qntm\.sh\/img\//);
+  assert.match(String(detail.meta?.background), /^https:\/\/qntm\.sh\/img\//);
+  assert.deepEqual(detail.meta?.cast, ["Alex", "Sam"]);
+});
+
+test("adult art falls back to PornDD covers and lazily redirects through the proxy", async () => {
+  const { buildServer } = await import("../src/server/app.js");
+  const { resetAdultArtCache } = await import("../src/server/adult-art.js");
+  resetAdultArtCache();
+  const html = `<html><body>
+    <a href="https://porndd.com/video/12345/brazzers-scene" title="Brazzers Scene 1080p">
+    <div class="item"><img data-original="https://cdn.porndd.example/cover.jpg"></div></a>
+  </body></html>`;
+  const http = artHttp((url) => {
+    if (url.includes("porndd.com/search/")) return html;
+    return {};
+  });
+  const envConfig = normalizeConfig({ adult: { enabled: true, web: { enabled: false } }, files: { porndd: true } });
+  const app = buildServer({ http, logger, envConfig });
+  try {
+    const res = await app.inject({ url: "/files/adult-poster?t=Brazzers.Scene.1080p.mp4" });
+    assert.equal(res.statusCode, 302);
+    assert.match(String(res.headers.location), /\/img\//, "resolved PornDD cover is proxied");
+    const miss = await app.inject({ url: "/files/adult-poster?t=No.Such.Scene.1080p" });
+    assert.equal(miss.statusCode, 302);
+    assert.match(String(miss.headers.location), /\/assets\/adult-cover\.png$/);
+  } finally {
+    await app.close();
+  }
+});

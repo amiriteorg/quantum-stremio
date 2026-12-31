@@ -37,6 +37,7 @@ import {
 } from "../core/images.js";
 import { hasHostPreview, hostPreview } from "../sources/hosters/previews.js";
 import { findPoster, findTitle, posterQueryFor } from "./posters.js";
+import { findAdultArt } from "./adult-art.js";
 import { handleProxy, proxyUrl } from "./proxy.js";
 import {
   adultConfirmPage,
@@ -1406,6 +1407,31 @@ ${items
       return reply.code(404).header("cache-control", "public, max-age=3600").send("No preview");
     }
     return reply.header("content-type", image.type).header("cache-control", "public, max-age=86400").send(image.data);
+  });
+
+  // Lazy cover art for adult torrent/NZB rows: resolve the scene poster from metadata providers or
+  // the keyless PornDD catalog, and fall back to the neutral 18+ cover when no art matches.
+  app.get("/files/adult-poster", async (req, reply) => {
+    const query = req.query as { t?: string };
+    const title = String(query.t ?? "")
+      .trim()
+      .slice(0, 200);
+    const base = requestBaseUrl(envConfig, req);
+    reply.header("cache-control", "public, max-age=86400").header("x-robots-tag", "noindex");
+    if (title.length < 2) return reply.redirect(`${base}/assets/adult-cover.png`, 302);
+    const art = await findAdultArt(
+      envConfig,
+      http,
+      logger.child({ route: "adult-poster" }),
+      title,
+      AbortSignal.timeout(6_000),
+    ).catch(() => undefined);
+    const proxied = art?.poster ? imageProxyUrl(base, art.poster) : undefined;
+    if (!proxied) {
+      reply.header("cache-control", "public, max-age=600");
+      return reply.redirect(`${base}/assets/adult-cover.png`, 302);
+    }
+    return reply.redirect(proxied, 302);
   });
 
   app.get("/files/poster", async (req, reply) => {

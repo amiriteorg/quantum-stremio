@@ -189,7 +189,8 @@ the third-party RSS feeds, forum listings and search-engine dorks you configure.
   Nitroflare, DDownload…) appear as streams next to torrents for the matching film or episode
   (`files.streams`, on by default).
 - **Search:** prefix matching (`S02`, `2160`), typo tolerance, exact-phrase ranking, 4K/1080p/720p
-  and films/TV filters, posters for mainstream results, RSS per search and OpenSearch.
+  and films/TV filters, posters for mainstream results, scene covers for adult torrents/NZBs
+  (metadata providers with a keyless PornDD fallback), RSS per search and OpenSearch.
 - **Public:** anyone can browse the newest links at `/files` or search (`?q=…&h=filejoker`,
   `sort=newest`); JSON at `/api/files`. Visitors who saved their settings on the device open links
   through their own debrid account.
