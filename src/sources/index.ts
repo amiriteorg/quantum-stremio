@@ -18,18 +18,28 @@ import { easynewsSource } from "./easynews.js";
 import { createQntmCoreSource, qntmCoreUrl } from "./own-index.js";
 import type { AdultProvider, Source } from "./types.js";
 
+// Only these built-in, credential-free sources can share pre-ranking results.
+const publicTorrents = new Map<Source, keyof Config["torrent"]>([
+  [apibaySource, "apibay"],
+  [knabenSource, "knaben"],
+  [bitsearchSource, "bitsearch"],
+  [ytsSource, "yts"],
+  [eztvSource, "eztv"],
+  [torrentsCsvSource, "torrentscsv"],
+  [nyaaSource, "nyaa"],
+]);
+
+export function isPublicTorrentSource(source: Source): boolean {
+  return publicTorrents.has(source);
+}
+
 /** All torrent/NZB/web sources enabled for this config. */
 export function buildSources(config: Config): Source[] {
-  const sources: Source[] = [
-    apibaySource,
-    knabenSource,
-    bitsearchSource,
-    ytsSource,
-    eztvSource,
-    torrentsCsvSource,
-    nyaaSource,
-    archiveSource,
-  ];
+  const sources: Source[] = [];
+  for (const [source, toggle] of publicTorrents) {
+    if (config.torrent?.[toggle] !== false) sources.push(source);
+  }
+  sources.push(archiveSource);
   for (const indexer of config.torznab ?? []) {
     sources.push(createTorznabSource(indexer));
   }

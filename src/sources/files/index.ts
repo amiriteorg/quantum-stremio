@@ -1,20 +1,20 @@
-import { entriesForMode, isSafeCandidate, isSafeIndexEntry, safeIndexEntries } from "./safety.js";
+import { adultOnlyIndexEntries, entriesForMode, isSafeCandidate, safeIndexEntries } from "./safety.js";
 import { isBlockedContent } from "./blocklist.js";
 import type { Candidate, Config, SearchQuery } from "../../core/types.js";
 import type { HttpClient } from "../../core/http.js";
 import type { Source, SourceContext } from "../types.js";
 import { parseReleaseName, queryMatches } from "../../core/title.js";
 import { titleHasPhrase } from "../../core/adult-detect.js";
-import { hosterPlayable } from "../hosters/index.js";
+import { hosterPlayable, type HosterId } from "../hosters/index.js";
 import { createRssSource } from "./rss.js";
 import { pornddSource } from "./porndd.js";
 import { smgSource } from "./smg.js";
-import { isArchive } from "./index-source.js";
-export { isArchive };
+import { isArchive, withoutArchives } from "./index-source.js";
+export { isArchive, withoutArchives };
 import { createWebdavSource } from "./webdav.js";
 import {
-  filterFileIndex,
-  loadFileIndex,
+  matchesFileFilters,
+  indexSnapshot,
   normalizeFileUrl,
   searchFileIndex,
   type FileIndexEntry,
@@ -130,20 +130,7 @@ export { pornddRecent } from "./porndd.js";
 export { type ContentMode, isSafeCandidate, safeIndexEntries } from "./safety.js";
 export { createRssSource, itemCandidates, parseFeed } from "./rss.js";
 
-let cachedIndex: { at: number; entries: FileIndexEntry[] } | undefined;
-const INDEX_CACHE_MS = 60_000;
-
-async function currentIndexEntries(): Promise<FileIndexEntry[]> {
-  if (cachedIndex && Date.now() - cachedIndex.at < INDEX_CACHE_MS) return cachedIndex.entries;
-  const state = await loadFileIndex();
-  cachedIndex = { at: Date.now(), entries: state.entries };
-  return state.entries;
-}
-
-/** Test hook: forget the cached index snapshot (the server keeps it for a minute). */
-export function resetIndexEntriesCache(): void {
-  cachedIndex = undefined;
-}
+export { resetIndexSnapshot as resetIndexEntriesCache } from "./index-store.js";
 
 function filenameTitle(url: string): string {
   try {
@@ -258,26 +245,10 @@ export function recentTitleKey(title: string): string {
     .trim();
 }
 
-/** Rows the "new files" catalogs may show: a usable title, newest first, one per release. */
-function recentList(entries: FileIndexEntry[]): FileIndexEntry[] {
-  const sorted = entries.slice().sort((a, b) => b.addedAt - a.addedAt || (a.url < b.url ? -1 : a.url > b.url ? 1 : 0));
-  const seen = new Set<string>();
-  const out: FileIndexEntry[] = [];
-  for (const entry of sorted) {
-    if (looksLikeHosterId(entry) || isArchive(entry)) continue;
-    const title = indexEntryTitle(entry);
-    if (!title) continue;
-    const key = recentTitleKey(title);
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    out.push(entry);
-  }
-  return out;
-}
-
 export type RecentMode = "safe" | "adult" | "adultOnly" | "mixed";
 
 export interface RecentFilter {
+  playableHosts?: ReadonlySet<HosterId>;
   /** Only entries served by this hoster id (e.g. "filejoker"). */
   hoster?: string;
   /** Only entries whose title contains this word, case-insensitive. */
@@ -288,39 +259,31 @@ export interface RecentFilter {
   kind?: "movie" | "series";
 }
 
-const recentCache = new WeakMap<FileIndexEntry[], Map<RecentMode, FileIndexEntry[]>>();
+const newestFirst = new WeakMap<FileIndexEntry[], FileIndexEntry[]>();
 
-function recentBase(entries: FileIndexEntry[], mode: RecentMode): FileIndexEntry[] {
-  let perMode = recentCache.get(entries);
-  if (!perMode) {
-    perMode = new Map();
-    recentCache.set(entries, perMode);
+function recentList(entries: FileIndexEntry[], filter: RecentFilter, need: number): FileIndexEntry[] {
+  let sorted = newestFirst.get(entries);
+  if (!sorted) {
+    sorted = entries.slice().sort((a, b) => b.addedAt - a.addedAt || (a.url < b.url ? -1 : a.url > b.url ? 1 : 0));
+    newestFirst.set(entries, sorted);
   }
-  const cached = perMode.get(mode);
-  if (cached) return cached;
-  const safe = new Set(safeIndexEntries(entries));
-  let list: FileIndexEntry[];
-  if (mode === "safe") {
-    list = recentList(entries.filter((entry) => safe.has(entry)));
-  } else if (mode === "adultOnly") {
-    list = recentList(entries.filter((entry) => !safe.has(entry)));
-  } else if (mode === "mixed") {
-    // Interleave mainstream and adult rows: the index is adult-heavy, and one kind should not
-    // bury the other in a browse row.
-    const mainstream = recentList(entries.filter((entry) => safe.has(entry)));
-    const all = recentList(entries);
-    const mainstreamSet = new Set(mainstream);
-    const adult = all.filter((entry) => !mainstreamSet.has(entry));
-    list = [];
-    for (let index = 0; index < Math.max(mainstream.length, adult.length); index += 1) {
-      if (index < mainstream.length) list.push(mainstream[index]!);
-      if (index < adult.length) list.push(adult[index]!);
-    }
-  } else {
-    list = recentList(entries);
+  // An inaccessible or lower-resolution mirror must not claim the release's only slot.
+  // Stop as soon as the requested page is full instead of parsing every title in the index.
+  const seen = new Set<string>();
+  const out: FileIndexEntry[] = [];
+  for (const entry of sorted) {
+    if (filter.playableHosts && !filter.playableHosts.has(entry.hoster)) continue;
+    if (filter.hoster && entry.hoster !== filter.hoster) continue;
+    if (filter.word && !titleHasPhrase(entry.title, filter.word)) continue;
+    if ((filter.quality || filter.kind) && !matchesFileFilters(entry, filter)) continue;
+    if (looksLikeHosterId(entry) || isArchive(entry)) continue;
+    const key = recentTitleKey(indexEntryTitle(entry));
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(entry);
+    if (out.length >= need) break;
   }
-  perMode.set(mode, list);
-  return list;
+  return out;
 }
 
 /**
@@ -334,19 +297,23 @@ export async function indexedRecent(
   filter: RecentFilter = {},
 ): Promise<Candidate[]> {
   try {
-    const entries = await currentIndexEntries();
-    let list = recentBase(entries, mode);
-    if (filter.hoster) list = list.filter((entry) => entry.hoster === filter.hoster);
-    if (filter.word) list = list.filter((entry) => titleHasPhrase(entry.title, filter.word as string));
-    if (filter.quality || filter.kind) {
-      list = filterFileIndex(list, {
-        ...(filter.quality ? { quality: filter.quality } : {}),
-        ...(filter.kind ? { kind: filter.kind } : {}),
-      });
-    }
+    const { entries } = await indexSnapshot();
     const start = Math.max(0, Math.trunc(offset));
     const take = Math.max(1, Math.min(200, Math.trunc(limit)));
-    return list.slice(start, start + take).map((entry) => entryToCandidate(entry));
+    const need = start + take;
+    let list: FileIndexEntry[] = [];
+    if (mode === "mixed") {
+      const safe = recentList(safeIndexEntries(entries), filter, need);
+      const adult = recentList(adultOnlyIndexEntries(entries), filter, need);
+      for (let i = 0; i < Math.max(safe.length, adult.length) && list.length < need; i++) {
+        if (safe[i]) list.push(safe[i]!);
+        if (adult[i]) list.push(adult[i]!);
+      }
+    } else {
+      const pool = mode === "adultOnly" ? adultOnlyIndexEntries(entries) : entriesForMode(entries, mode);
+      list = recentList(pool, filter, need);
+    }
+    return list.slice(start, need).map((entry) => entryToCandidate(entry));
   } catch {
     return [];
   }
@@ -359,7 +326,7 @@ export async function indexedRecent(
 /** Index-only adult search for curated catalog feeds (no live sources, fast and cached). */
 export async function searchAdultIndexOnly(title: string, limit = 20): Promise<Candidate[]> {
   try {
-    const entries = (await currentIndexEntries()).filter((entry) => !isSafeIndexEntry(entry));
+    const entries = adultOnlyIndexEntries((await indexSnapshot()).entries);
     return searchFileIndex(entries, title, { limit, minCoverage: 0.6 })
       .filter((entry) => !isArchive(entry))
       .map((entry) => entryToCandidate(entry, title));
@@ -373,23 +340,32 @@ export async function searchFilesWithIndex(
   query: SearchQuery,
   ctx: FileSearchContext,
   limit = 30,
-  opts: { adultOnly?: boolean } = {},
+  opts: { adultOnly?: boolean; playableHosts?: ReadonlySet<HosterId>; hoster?: string } = {},
 ): Promise<Candidate[]> {
   const adult = query.adult === true;
-  const live = (await searchFiles(config, query, ctx, limit)).filter((candidate) =>
-    opts.adultOnly ? candidate.adult === true || !isSafeCandidate(candidate) : adult || isSafeCandidate(candidate),
-  );
+  if (opts.adultOnly && !adult) return [];
+  const liveSearch = searchFiles(config, query, ctx, limit).catch(() => []);
   let indexed: Candidate[] = [];
   try {
-    const entries = entriesForMode(await currentIndexEntries(), adult ? "adult" : "safe");
-    const pool = opts.adultOnly ? entries.filter((entry) => !isSafeIndexEntry(entry)) : entries;
-    indexed = searchFileIndex(pool, query.title, { limit, minCoverage: 0.6 })
-      // Split archives (".part1.rar", ".zip") cannot stream; browse rows already skip them.
-      .filter((entry) => !isArchive(entry))
-      .map((entry) => entryToCandidate(entry, query.title));
+    const { entries } = await indexSnapshot();
+    const pool = opts.adultOnly ? adultOnlyIndexEntries(entries) : entriesForMode(entries, adult ? "adult" : "safe");
+    indexed = searchFileIndex(withoutArchives(pool), query.title, {
+      limit,
+      minCoverage: 0.6,
+      playableHosts: opts.playableHosts,
+      hoster: opts.hoster,
+      dedupe: true,
+    }).map((entry) => entryToCandidate(entry, query.title));
   } catch {
     indexed = [];
   }
+  const live = (await liveSearch).filter((candidate) => {
+    if (opts.hoster && candidate.hoster !== opts.hoster) return false;
+    if (opts.playableHosts && candidate.hoster && !hosterPlayable(candidate.hoster, config)) return false;
+    return opts.adultOnly
+      ? candidate.adult === true || !isSafeCandidate(candidate)
+      : adult || isSafeCandidate(candidate);
+  });
   const seen = new Set<string>();
   for (const candidate of live) {
     if (!candidate.webUrl) continue;

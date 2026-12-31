@@ -1,3 +1,4 @@
+import { createCache, type TtlCache } from "../core/cache.js";
 import type { AddonMeta, MediaType } from "../core/types.js";
 import type { HttpClient } from "../core/http.js";
 
@@ -90,6 +91,9 @@ function toMeta(meta: CinemetaMeta): AddonMeta {
   };
 }
 
+const META_TTL_MS = 5 * 60_000;
+const metaCaches = new WeakMap<HttpClient, TtlCache<AddonMeta | undefined>>();
+
 export async function fetchCinemetaMeta(
   http: HttpClient,
   type: MediaType,
@@ -98,12 +102,24 @@ export async function fetchCinemetaMeta(
 ): Promise<AddonMeta | undefined> {
   // Stremio series ids may carry ":season:episode"; Cinemeta wants the base id.
   const baseId = id.split(":")[0] ?? id;
-  try {
+  const load = async () => {
     const response = await http.json<CinemetaResponse>(`${BASE}/meta/${type}/${encodeURIComponent(baseId)}.json`, {
       timeoutMs: 9_000,
       signal,
     });
     return response.meta ? toMeta(response.meta) : undefined;
+  };
+  try {
+    if (signal) return await load();
+    let cache = metaCaches.get(http);
+    if (!cache) {
+      cache = createCache({ max: 128, ttlMs: META_TTL_MS });
+      metaCaches.set(http, cache);
+    }
+    const key = `${type}:${baseId}`;
+    const meta = await cache.getOrSet(key, META_TTL_MS, load);
+    if (!meta) cache.delete(key);
+    return structuredClone(meta);
   } catch {
     return undefined;
   }

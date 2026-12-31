@@ -3766,3 +3766,161 @@ test("saved profiles update in place: the Stremio link stays valid across config
     await rm(file, { force: true });
   }
 });
+
+test("index readers share concurrent reads and revalidate replacements without serving removed entries", async () => {
+  const { indexSnapshot, saveFileIndex, resetIndexSnapshot } = await import("../src/sources/files/index-store.js");
+  const { mkdtemp, rename, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = await mkdtemp(join(tmpdir(), "quantum-snapshot-"));
+  const file = join(dir, "index.json");
+  const other = join(dir, "updated.json");
+  const now = Date.now;
+  let clock = now();
+  Date.now = () => clock;
+  try {
+    assert.equal((await indexSnapshot(file)).entries.length, 0);
+    const entries = [
+      {
+        url: "https://filejoker.net/abcdef123/Harbor.2024.1080p.mkv",
+        title: "Harbor.2024.1080p.mkv",
+        hoster: "filejoker" as const,
+        addedAt: clock,
+        source: "Movies",
+      },
+    ];
+    await saveFileIndex({ entries, updatedAt: 1 }, file);
+    const [first, concurrent] = await Promise.all([indexSnapshot(file), indexSnapshot(file)]);
+    assert.equal(first.entries.length, 1);
+    assert.equal(first, concurrent);
+    clock += 61_000;
+    assert.equal(await indexSnapshot(file), first, "unchanged file retains search caches");
+    await saveFileIndex({ entries, updatedAt: 2 }, other);
+    await rename(other, file);
+    clock += 31_000;
+    assert.equal((await indexSnapshot(file)).updatedAt, 2, "external atomic replacement");
+    await saveFileIndex({ entries, updatedAt: 3 }, file);
+    assert.equal((await indexSnapshot(file)).updatedAt, 3, "local save invalidates immediately");
+    await rm(file);
+    clock += 31_000;
+    assert.equal((await indexSnapshot(file)).entries.length, 0);
+  } finally {
+    Date.now = now;
+    resetIndexSnapshot();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("shared index caches isolate safe, opt-in and playable-host results before pagination", async () => {
+  const { adultOnlyIndexEntries, safeIndexEntries } = await import("../src/sources/files/safety.js");
+  const { withoutArchives } = await import("../src/sources/files/index.js");
+  const entries = (["filejoker", "keep2share", "filejoker", "filejoker"] as const).map((hoster, i) => ({
+    url: `https://example.test/${i}/Harbor.2024.1080p.mkv`,
+    title: "Harbor.2024.1080p." + (i === 3 ? "zip" : "mkv"),
+    source: i === 2 ? "Adult" : "Movies",
+    hoster,
+    addedAt: 4 - i,
+  }));
+  const safe = withoutArchives(safeIndexEntries(entries));
+  const other = adultOnlyIndexEntries(entries);
+  assert.equal(safe, withoutArchives(safeIndexEntries(entries)));
+  assert.equal(other, adultOnlyIndexEntries(entries));
+  assert.deepEqual(safe, entries.slice(0, 2));
+  assert.deepEqual(other, [entries[2]]);
+  const search = (pool: typeof entries, ...hosts: Array<"filejoker" | "keep2share">) =>
+    searchFileIndex(pool, "Harbor", { limit: 1, playableHosts: new Set(hosts) });
+  assert.deepEqual(search(safe, "filejoker"), [entries[0]]);
+  assert.deepEqual(search(safe, "keep2share"), [entries[1]]);
+  assert.deepEqual(search(safe), []);
+  assert.deepEqual(search(other, "filejoker"), [entries[2]]);
+  assert.deepEqual(search(safe, "filejoker"), [entries[0]]);
+});
+
+test("catalogs select playable mirrors before deduplication and paging, including FileJoker session logins", async () => {
+  const { handleCatalog } = await import("../src/addon/catalog.js");
+  const { saveFileIndex, resetIndexSnapshot } = await import("../src/sources/files/index-store.js");
+  const { indexStreamsEnabled } = await import("../src/sources/files/index-source.js");
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = await mkdtemp(join(tmpdir(), "quantum-mirrors-"));
+  const previous = process.env.FILE_INDEX_FILE;
+  process.env.FILE_INDEX_FILE = join(dir, "index.json");
+  resetDebridHosts();
+  try {
+    const mirrors = [
+      ["filejoker", "https://filejoker.net"],
+      ["keep2share", "https://k2s.cc/file"],
+      ["rapidgator", "https://rapidgator.net/file"],
+      ["filefactory", "https://filefactory.com/file"],
+    ] as const;
+    const entries = mirrors.flatMap(([hoster, host], priority) =>
+      Array.from({ length: 65 }, (_, i) => {
+        const title = `Harbor.Studio.XXX.Episode.${i}.1080p.mp4`;
+        return {
+          url: `${host}/abcde${i}/${title}`,
+          title,
+          hoster,
+          source: "Adult",
+          addedAt: 1000 - priority * 100 - i,
+        };
+      }),
+    );
+    await saveFileIndex({ entries, updatedAt: 1 });
+    const deps = ctx(fakeHttp(() => ({})));
+    for (const [debrid, expected] of [
+      ["realdebrid", "keep2share"],
+      ["torbox", "filefactory"],
+      ["debridlink", "rapidgator"],
+      ["login", "filejoker"],
+    ] as const) {
+      const config = normalizeConfig({
+        debrid: debrid === "login" ? {} : { [debrid]: "fixture" },
+        files: {
+          enabled: true,
+          porndd: false,
+          smg: false,
+          ...(debrid === "login" ? { hosters: { filejoker: { cookie: "session=fixture" } } } : {}),
+        },
+        adult: { enabled: true, web: { enabled: false } },
+      });
+      assert.equal(indexStreamsEnabled(config), true);
+      const page = await handleCatalog(config, "movie", "quantum-adult-files", { skip: 60 }, deps);
+      assert.equal(page.metas.length, 5, debrid);
+      const found = await handleCatalog(config, "movie", "quantum-files", { search: "Harbor Studio" }, deps);
+      assert.equal(found.metas.length, 60, debrid);
+      for (const meta of [...page.metas, ...found.metas]) {
+        assert.equal(unpackReleaseMeta(meta.id)?.hoster, expected, debrid);
+      }
+    }
+    const config = normalizeConfig({ files: { enabled: true, porndd: false, smg: false }, adult: { enabled: true } });
+    const k2s = await handleCatalog(config, "movie", "quantum-adult-files", { genre: "K2S" }, deps);
+    assert.equal(k2s.metas.length, 60);
+    assert.ok(k2s.metas.every((meta) => unpackReleaseMeta(meta.id)?.hoster === "keep2share"));
+  } finally {
+    if (previous === undefined) delete process.env.FILE_INDEX_FILE;
+    else process.env.FILE_INDEX_FILE = previous;
+    resetIndexSnapshot();
+    resetDebridHosts();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("plain and generic K2S and FileJoker links retain individual release names", () => {
+  const html = `<h2>Studio collection</h2>
+    https://k2s.cc/file/abc123/Studio.River.1080p.mp4
+    <a href="https://filejoker.net/abc123/Studio.Forest.2160p.mp4">Download</a>`;
+  const entries = extractPageEntries(html, "https://example.test/collection", "Adult");
+  assert.deepEqual(entries.map((entry) => entry.title).sort(), ["Studio.Forest.2160p.mp4", "Studio.River.1080p.mp4"]);
+});
+
+test("a descriptive filename cannot erase a blocked or adult collection heading", () => {
+  const page = (heading: string) =>
+    extractPageEntries(
+      `<h2>${heading}</h2><a href="https://k2s.cc/file/abc123/Harbor.2024.1080p.mkv">Download</a>`,
+      "https://example.test/collection",
+      "Forum",
+    );
+  assert.equal(page("XXX collection")[0]?.title, "XXX collection");
+  assert.deepEqual(page("XXX hidden camera collection"), []);
+});

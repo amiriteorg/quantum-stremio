@@ -699,3 +699,53 @@ test("bitsearch source maps infohashes and keeps adult categories apart", async 
   const off = ctx(http, normalizeConfig({ torrent: { bitsearch: false } }));
   assert.deepEqual(await bitsearchSource.search({ type: "movie", title: "The Matrix" }, off, 5), []);
 });
+
+test("repeat public searches share requests but isolate modes, provider switches and mutable ranking data", async () => {
+  const { collectCandidates } = await import("../src/pipeline/search.js");
+  let calls = 0;
+  const http = fakeHttp(() => {
+    calls++;
+    return {
+      json: [
+        { id: "1", name: "Harbor.2024.1080p", info_hash: "a".repeat(40), category: 201 },
+        { id: "2", name: "Harbor.XXX.1080p", info_hash: "b".repeat(40), category: 505 },
+      ],
+    };
+  });
+  const config = normalizeConfig({
+    torrent: { knaben: false, yts: false, bitsearch: false, torrentscsv: false, archive: false },
+    adult: { enabled: true, web: { enabled: false } },
+    files: { enabled: false },
+  });
+  const search = (adult = false) => collectCandidates(config, { type: "movie", title: "Harbor", adult }, ctx(http));
+  const [first, concurrent] = await Promise.all([search(), search()]);
+  assert.equal(calls, 1);
+  first[0]!.cachedBy = ["torbox"];
+  first[0]!.parsed.title = "changed";
+  assert.equal(concurrent[0]?.cachedBy, undefined);
+  const warm = await search();
+  assert.equal(warm[0]?.cachedBy, undefined);
+  assert.notEqual(warm[0]?.parsed.title, "changed");
+  assert.equal(calls, 1);
+  assert.equal((await search(true))[0]?.adult, true);
+  assert.equal(calls, 2);
+  config.torrent.apibay = false;
+  assert.deepEqual(await search(), []);
+  assert.equal(calls, 2);
+});
+
+test("Cinemeta coalesces concurrent episode metadata requests and retries a failed lookup", async () => {
+  const { fetchCinemetaMeta } = await import("../src/meta/cinemeta.js");
+  let calls = 0;
+  const http = fakeHttp(() => {
+    if (++calls === 1) throw new Error("temporary outage");
+    return { json: { meta: { id: "tt1234567", type: "series", name: "Harbor", genres: ["Drama"] } } };
+  });
+  const meta = (episode: number) => fetchCinemetaMeta(http, "series", `tt1234567:1:${episode}`);
+  assert.equal(await meta(1), undefined);
+  const [a, b] = await Promise.all([meta(1), meta(2)]);
+  a!.genres!.push("changed");
+  assert.deepEqual(b?.genres, ["Drama"]);
+  assert.deepEqual((await meta(3))?.genres, ["Drama"]);
+  assert.equal(calls, 2);
+});

@@ -42,6 +42,7 @@ import { collectCandidates, type SearchContext } from "../pipeline/search.js";
 import { hasHostPreview } from "../sources/hosters/previews.js";
 import { hosterHasLogin, hosterLabel, hosterNeedsDebrid, hosterUnlockers } from "../sources/hosters/index.js";
 import {
+  adultOnlyIndexEntries,
   entriesForMode,
   isAdultText,
   isSafeCandidate,
@@ -50,7 +51,13 @@ import {
   modeFromCookie,
   type ContentMode,
 } from "../sources/files/safety.js";
-import { indexEntryTitle, isArchive, recentTitleKey, searchEntryTitle } from "../sources/files/index.js";
+import {
+  withoutArchives,
+  indexEntryTitle,
+  isArchive,
+  recentTitleKey,
+  searchEntryTitle,
+} from "../sources/files/index.js";
 import {
   fileIndexOverview,
   filterFileIndex,
@@ -1110,7 +1117,7 @@ export function registerCompanionApi(app: FastifyInstance, deps: CompanionDeps):
       );
     }
     if (adult) {
-      const adultOnly = entriesForMode(state.entries, "adult").filter((entry) => !isSafeIndexEntry(entry));
+      const adultOnly = adultOnlyIndexEntries(state.entries);
       const adultFiles = recentFileItems(base, adultOnly, true);
       if (adultFiles.length) {
         jobs.push(
@@ -1157,7 +1164,7 @@ export function registerCompanionApi(app: FastifyInstance, deps: CompanionDeps):
 
     const mode: ContentMode = params.adultMode ? "adult" : "safe";
     const state = await deps.getIndex();
-    const visible = entriesForMode(state.entries, mode).filter((entry) => !isArchive(entry));
+    const visible = withoutArchives(entriesForMode(state.entries, mode));
     const baseFilters = resolveFilters(viewConfig);
     const searchFilters: Required<FiltersConfig> = {
       ...baseFilters,

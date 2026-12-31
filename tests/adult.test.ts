@@ -1437,3 +1437,54 @@ test("adult art falls back to PornDD covers and lazily redirects through the pro
     await app.close();
   }
 });
+
+test("release-only catalogs skip web sources in both modes and load keyless artwork on demand", async () => {
+  const calls: string[] = [];
+  const http = fakeHttp((url) => {
+    calls.push(url);
+    if (url.includes("apibay.org")) {
+      return [
+        {
+          id: "1",
+          name: "Harbor.2024.1080p.WEB-DL",
+          info_hash: "b".repeat(40),
+          seeders: "10",
+          size: "1500000000",
+          category: "201",
+        },
+        {
+          id: "2",
+          name: "Harbor.XXX.1080p.WEB-DL",
+          info_hash: "c".repeat(40),
+          seeders: "10",
+          size: "1500000000",
+          category: "505",
+        },
+      ];
+    }
+    return {};
+  });
+  const deps = { http, logger, baseUrl: "https://qntm.sh" };
+  const config = normalizeConfig({
+    adult: { enabled: true, web: { enabled: false } },
+    torrent: { apibay: true, archive: true, knaben: false, torrentscsv: false, bitsearch: false, yts: false },
+    files: { enabled: true, porndd: true, smg: false },
+  });
+  const safe = await handleCatalog(config, "movie", "quantum-torrents", { search: "Harbor" }, deps);
+  assert.ok(safe.metas.length);
+  assert.ok(!calls.some((url) => url.includes("archive.org")));
+  const adult = await handleCatalog(config, "movie", "quantum-adult-torrents", { search: "Harbor" }, deps);
+  assert.ok(adult.metas.length);
+  assert.ok(!calls.some((url) => url.includes("porndd.com")));
+  assert.ok(adult.metas[0]?.poster?.includes("/files/adult-poster"));
+});
+
+test("direct adult catalog requests with adult mode disabled perform no searches", async () => {
+  const calls: string[] = [];
+  const deps = { http: fakeHttp((url) => calls.push(url)), logger, baseUrl: "https://qntm.sh" };
+  const config = normalizeConfig({ adult: { enabled: false, web: { enabled: false } } });
+  for (const id of ["quantum-adult", "quantum-adult-recent", "quantum-adult-torrents"]) {
+    assert.deepEqual(await handleCatalog(config, "movie", id, { search: "Harbor" }, deps), { metas: [] });
+  }
+  assert.deepEqual(calls, []);
+});

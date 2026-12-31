@@ -105,16 +105,25 @@ export function isSafeCandidate(candidate: Pick<Candidate, "title" | "sourceLabe
   return !isAdultText(candidate.title, candidate.sourceLabel);
 }
 
-const safeCache = new WeakMap<FileIndexEntry[], FileIndexEntry[]>();
+const partitions = new WeakMap<FileIndexEntry[], { safe: FileIndexEntry[]; other: FileIndexEntry[] }>();
 
-/** The safe subset of an index, memoised per loaded entries array. */
-export function safeIndexEntries(entries: FileIndexEntry[]): FileIndexEntry[] {
-  let safe = safeCache.get(entries);
-  if (!safe) {
-    safe = entries.filter(isSafeIndexEntry);
-    safeCache.set(entries, safe);
+function splitEntries(entries: FileIndexEntry[]) {
+  let parts = partitions.get(entries);
+  if (!parts) {
+    parts = { safe: [], other: [] };
+    for (const entry of entries) (isSafeIndexEntry(entry) ? parts.safe : parts.other).push(entry);
+    partitions.set(entries, parts);
   }
-  return safe;
+  return parts;
+}
+
+export function safeIndexEntries(entries: FileIndexEntry[]): FileIndexEntry[] {
+  return splitEntries(entries).safe;
+}
+
+/** The complement of safe mode, including unclassified entries. Only for opt-in rows. */
+export function adultOnlyIndexEntries(entries: FileIndexEntry[]): FileIndexEntry[] {
+  return splitEntries(entries).other;
 }
 
 export function entriesForMode(entries: FileIndexEntry[], mode: ContentMode): FileIndexEntry[] {

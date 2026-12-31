@@ -25,7 +25,7 @@ import { archiveSource } from "../sources/torrent/archive.js";
 import { runSearch } from "../pipeline/search.js";
 import { previewProxyUrl, proxyAddonImage } from "../core/images.js";
 import { hasHostPreview } from "../sources/hosters/previews.js";
-import { hosterPlayable } from "../sources/hosters/index.js";
+import { HOSTER_LABELS, hosterPlayable, type HosterId } from "../sources/hosters/index.js";
 import { listWebdavVideos } from "../sources/files/webdav.js";
 import { browseTubeScenes } from "../sources/adult/web.js";
 import { packReleaseMeta } from "./ids.js";
@@ -48,6 +48,13 @@ export interface CatalogExtra {
 /** Does this link have any account that could open a premium hoster? */
 function hasStreamAccounts(config: Config): boolean {
   return configuredDebrids(config).length > 0 || Object.keys(config.files?.hosters ?? {}).length > 0;
+}
+
+/** Resolve live host support once per host, before selecting mirrors or paging the index. */
+function catalogHosts(config: Config): ReadonlySet<HosterId> | undefined {
+  if (!hasStreamAccounts(config)) return undefined;
+  const hosts = Object.keys(HOSTER_LABELS) as HosterId[];
+  return new Set(hosts.filter((host) => hosterPlayable(host, config)));
 }
 
 /** One row per adult release, across metadata providers and file mirrors. */
@@ -292,13 +299,11 @@ async function handleCatalogInner(
   }
 
   if (id === "quantum-movies" || id === "quantum-series") {
-    const metas = search
-      ? await searchCinemeta(deps.http, type, search, deps.signal)
-      : await topCinemeta(deps.http, type, deps.signal);
-    if (search && type === "movie") {
-      metas.push(...(await archiveMetas(config, search, deps, 6)));
-    }
-    return { metas: metas.slice(skip, skip + 60) };
+    const [metas, archive] = await Promise.all([
+      search ? searchCinemeta(deps.http, type, search, deps.signal) : topCinemeta(deps.http, type, deps.signal),
+      search && type === "movie" ? archiveMetas(config, search, deps, 6) : [],
+    ]);
+    return { metas: [...metas, ...archive].slice(skip, skip + 60) };
   }
 
   if (id === "quantum-movies-discover" || id === "quantum-series-discover") {
@@ -386,6 +391,7 @@ async function handleCatalogInner(
           ...(deps.clientIp ? { clientIp: deps.clientIp } : {}),
           ...(deps.signal ? { signal: deps.signal } : {}),
         },
+        { releasesOnly: true },
       );
     } catch (error) {
       deps.logger.debug({ err: String(error), catalog: id }, "torrent search catalog failed");
@@ -394,7 +400,10 @@ async function handleCatalogInner(
     const baseRows = candidates
       .filter((candidate) => candidate.protocol === "torrent" || candidate.protocol === "nzb")
       .slice(skip, skip + 60);
-    const rows = adult ? await enrichAdultCandidates(baseRows, config, deps, 12) : baseRows;
+    // With no private metadata provider, the lazy poster route can resolve the same public
+    // cover on demand without blocking the whole page on a batch of image searches.
+    const rows =
+      adult && metadataProviders(config).length ? await enrichAdultCandidates(baseRows, config, deps, 12) : baseRows;
     return {
       metas: rows.map((candidate) => ({
         id: packReleaseMeta(adult && !candidate.adult ? { ...candidate, adult: true } : candidate),
@@ -515,15 +524,10 @@ async function handleCatalogInner(
     const filter = fileGenreFilter(genre);
     let candidates: Candidate[] = [];
     try {
-      candidates = await indexedRecent(skip + 60, "adultOnly", skip, filter);
+      candidates = await indexedRecent(60, "adultOnly", skip, { ...filter, playableHosts: catalogHosts(config) });
       candidates = await enrichAdultCandidates(candidates, config, deps);
     } catch (error) {
       deps.logger.debug({ err: String(error) }, "adult file catalog failed");
-    }
-    // With any account configured, only rows something can actually open: a FileJoker row for a
-    // visitor whose debrids dropped the host and who has no FileJoker login is a dead end.
-    if (hasStreamAccounts(config)) {
-      candidates = candidates.filter((candidate) => !candidate.hoster || hosterPlayable(candidate.hoster, config));
     }
     const withPreviews = candidates.map((candidate) => {
       const link = candidate.webUrl;
@@ -537,6 +541,7 @@ async function handleCatalogInner(
   }
 
   if (id === "quantum-adult" || id === "quantum-adult-recent") {
+    if (!adultEnabled(config)) return { metas: [] };
     const genre = extra.genre?.trim();
     const query = search || (genre && genre !== "Trending" ? genre : "");
     const seen = new Set<string>();
@@ -588,12 +593,9 @@ async function handleCatalogInner(
           }
         })()
       : Promise.resolve([]);
-    const scenes = query
-      ? await adultMetadata(config, query, deps, 60)
-      : await adultRecent(config, genre, deps, 60, page);
-    const providerScenes = scenes.map(sceneToMeta);
+    const metadata = query ? adultMetadata(config, query, deps, 60) : adultRecent(config, genre, deps, 60, page);
     const word = genre && genre !== "Trending" ? genre : undefined;
-    const accounts = hasStreamAccounts(config);
+    const playableHosts = catalogHosts(config);
     let metas: AddonMeta[];
     if (search) {
       let found: Candidate[] = [];
@@ -608,35 +610,29 @@ async function handleCatalogInner(
             ...(deps.signal ? { signal: deps.signal } : {}),
           },
           Math.min(200, skip + 60),
-          { adultOnly: true },
+          { adultOnly: true, playableHosts },
         );
       } catch (error) {
         deps.logger.debug({ err: String(error) }, "adult index search failed");
       }
-      const playable = accounts
-        ? found.filter((candidate) => !candidate.hoster || hosterPlayable(candidate.hoster, config))
-        : found;
-      const tube = await tubeScenes;
+      const [tube, scenes] = await Promise.all([tubeScenes, metadata]);
       metas = dedupe([
-        ...playable.map((candidate) => candidateToMeta(candidate, true)),
+        ...found.map((candidate) => candidateToMeta(candidate, true)),
         ...tube.map(sceneToMeta),
-        ...providerScenes,
+        ...scenes.map(sceneToMeta),
       ]).slice(0, 60);
     } else {
-      const indexed = await indexedRecent(60, "adultOnly", skip, word ? { word } : {});
-      const playable = accounts
-        ? indexed.filter((candidate) => !candidate.hoster || hosterPlayable(candidate.hoster, config))
-        : indexed;
-      metas = dedupe([...playable.map((candidate) => candidateToMeta(candidate, true)), ...providerScenes]).slice(
-        0,
-        60,
-      );
+      const indexed = await indexedRecent(60, "adultOnly", skip, { word, playableHosts });
+      metas = dedupe([
+        ...indexed.map((candidate) => candidateToMeta(candidate, true)),
+        ...(await metadata).map(sceneToMeta),
+      ]).slice(0, 60);
     }
 
     // Keyless fallback / extra variety: adult torrents and web scenes when no metadata key is
     // configured. With metadata providers, this path would only add latency.
     if (!hasProviders && skip === 0 && metas.length < 20) {
-      if (query) {
+      if (query && !search) {
         const web = buildAdultProviders(config).find((provider) => provider.id === "web");
         if (web) {
           try {
@@ -677,19 +673,10 @@ async function handleCatalogInner(
             ...(deps.clientIp ? { clientIp: deps.clientIp } : {}),
             ...(deps.signal ? { signal: deps.signal } : {}),
           },
+          { skipTube: Boolean(query) },
         );
-        const enriched = await enrichAdultCandidates(
-          candidates.filter(
-            (candidate) => candidate.adult && (candidate.protocol === "torrent" || candidate.protocol === "nzb"),
-          ),
-          config,
-          deps,
-          12,
-        );
-        const byKey = new Map(enriched.map((candidate) => [candidate.key, candidate]));
-        for (const listed of candidates) {
+        for (const candidate of candidates) {
           if (metas.length >= 25) break;
-          const candidate = byKey.get(listed.key) ?? listed;
           if (!candidate.adult) continue;
           const packed =
             candidate.protocol === "web" && candidate.metadataId?.startsWith("quantum:w:")
@@ -730,7 +717,10 @@ async function handleCatalogInner(
       if (browsing) {
         // Paged over the whole index, with one row per release. Adult-enabled configs get a mix
         // of mainstream and adult rows instead of whichever refresh batch happened to be newest.
-        candidates = await indexedRecent(skip + 60, adult ? "mixed" : "safe", skip, recentFilter);
+        candidates = await indexedRecent(60, adult ? "mixed" : "safe", skip, {
+          ...recentFilter,
+          playableHosts: catalogHosts(config),
+        });
         if (adult && skip === 0) {
           try {
             candidates.push(...(await pornddRecent({ config, ...ctx }, 20)));
@@ -749,6 +739,7 @@ async function handleCatalogInner(
           },
           ctx,
           Math.min(200, skip + 60),
+          { playableHosts: catalogHosts(config), hoster: recentFilter.hoster },
         );
         // Mirrors on other hosts collapse to the best-ranked copy: one row per release.
         const seen = new Set<string>();

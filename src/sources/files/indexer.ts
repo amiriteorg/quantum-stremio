@@ -23,6 +23,7 @@ import {
   type FileIndexEntry,
 } from "./index-store.js";
 import { parseFeed } from "./rss.js";
+import { isAdultText } from "./safety.js";
 import { isBlockedContent } from "./blocklist.js";
 import { firstImage, imageForLink, pageImages, postStarts, socialImage } from "./post-images.js";
 
@@ -285,6 +286,12 @@ export function expandInitials(filename: string, heading: string): string {
 export function titleForLink(url: string, context: string): string {
   const filename = releaseFilename(url);
   if (!filename) return context;
+  if (
+    context &&
+    /^(?:file|video|clip|download|movie)(?:[. _-]+(?:\d{3,4}p|4k|hd|web|x26[45]))*\.\w{2,4}$/i.test(filename)
+  ) {
+    return context;
+  }
   const expanded = expandInitials(filename, context);
   if (expanded) return expanded;
   if (/^(?:[A-Za-z0-9]\.){2,}/.test(filename)) return context || filename;
@@ -338,6 +345,15 @@ export function extractPageEntries(html: string, pageUrl: string, source: string
     out.push(entry);
   };
 
+  // Collection pages often repeat one heading for dozens of distinct files. Prefer a
+  // descriptive filename, but never discard an exclusion or adult marker from the heading.
+  const pushFromContext = (url: string, context: string, image?: string) => {
+    const heading = context || pageTitle;
+    if (isBlockedContent(heading, source, url)) return;
+    const name = titleForLink(url, heading);
+    push(url, isAdultText(heading, source) && !isAdultText(name, source) ? heading : name, image);
+  };
+
   // Post headings ("<h1 class=entry-title>Show S01E02 1080p WEB</h1>") in document order, so a
   // link labelled only with its host can take the title of the post it sits in.
   const headings: Array<{ at: number; text: string }> = [];
@@ -371,21 +387,15 @@ export function extractPageEntries(html: string, pageUrl: string, source: string
     if (!href || !hosterIdForUrl(href)) continue;
     const anchor = cleanAnchorText(match[2] ?? "");
     const image = imageAt(match.index ?? 0) ?? cover;
-    // Some forums paste the hoster URL as the link text ("https://filejoker.net/abc123").
-    if (/^https?:\/\//i.test(anchor)) {
-      push(href, titleForLink(href, headingBefore(match.index ?? 0) || pageTitle), image);
+    if (
+      /^https?:\/\//i.test(anchor) ||
+      GENERIC_ANCHOR.test(anchor) ||
+      isHosterAnchor(anchor) ||
+      isActionAnchor(anchor)
+    ) {
+      pushFromContext(href, headingBefore(match.index ?? 0), image);
       continue;
     }
-    if (GENERIC_ANCHOR.test(anchor)) {
-      // "Download" alone: the post heading, or the page title, names the release.
-      push(href, headingBefore(match.index ?? 0), image);
-      continue;
-    }
-    if (isHosterAnchor(anchor) || isActionAnchor(anchor)) {
-      push(href, titleForLink(href, headingBefore(match.index ?? 0) || pageTitle), image);
-      continue;
-    }
-    // "Download" inside a thread: the thread title names the release.
     push(href, anchor, image);
   }
 
@@ -395,7 +405,7 @@ export function extractPageEntries(html: string, pageUrl: string, source: string
     const at = html.indexOf(link.url);
     const image = at >= 0 ? imageAt(at) : images.length === 1 ? images[0]?.url : cover;
     const context = at >= 0 ? headingBefore(at) : "";
-    push(link.url, context || pageTitle, image);
+    if (!seen.has(link.url)) pushFromContext(link.url, context, image);
   }
   return out;
 }

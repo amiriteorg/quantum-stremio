@@ -1,3 +1,4 @@
+import { createCache, type TtlCache } from "../core/cache.js";
 import { resolveFilters, UNBOUNDED_SOURCE_LIMIT } from "../core/config.js";
 import { rankCandidates } from "../core/scoring.js";
 import type { HttpClient } from "../core/http.js";
@@ -7,7 +8,7 @@ import { sleep, uniqueBy } from "../core/util.js";
 import { checkCachedForCandidates, createDebridProviders } from "../debrid/index.js";
 import { libraryCandidates } from "../debrid/library.js";
 import { scheduleWarmCache } from "../debrid/warm.js";
-import { buildAdultProviders, buildSources } from "../sources/index.js";
+import { buildAdultProviders, buildSources, isPublicTorrentSource } from "../sources/index.js";
 import type { AdultScene, SourceContext } from "../sources/types.js";
 import { recordSource } from "./source-stats.js";
 
@@ -53,6 +54,10 @@ export interface CollectOptions {
    * query when an episode was requested, otherwise films). Universal sources are not called twice.
    */
   allTypes?: boolean;
+  /** Torrent/NZB catalog rows cannot display direct or file-host links. */
+  releasesOnly?: boolean;
+  /** The calling catalog has already collected its tube scenes. */
+  skipTube?: boolean;
 }
 
 interface SourceCall {
@@ -66,6 +71,7 @@ function sourceCalls(sources: ReturnType<typeof buildSources>, query: SearchQuer
   const seriesQuery: SearchQuery = { ...query, type: "series" };
   const wantsEpisode = query.season !== undefined || query.episode !== undefined;
   for (const source of sources) {
+    if (opts.releasesOnly && source.protocol === "web") continue;
     if (source.adultOnly && query.adult !== true) continue;
     if (!opts.allTypes) {
       if (source.supports(query)) calls.push({ source, query });
@@ -78,6 +84,33 @@ function sourceCalls(sources: ReturnType<typeof buildSources>, query: SearchQuer
     calls.push({ source, query: chosen });
   }
   return calls;
+}
+
+const PUBLIC_SEARCH_MS = 60_000;
+const publicSearches = new WeakMap<HttpClient, TtlCache<Candidate[]>>();
+
+async function searchSource({ source, query }: SourceCall, ctx: SourceContext, limit: number): Promise<Candidate[]> {
+  const fetchResults = async () => {
+    const started = performance.now();
+    try {
+      const found = await source.search(query, ctx, limit);
+      recordSource(source.id, performance.now() - started, true);
+      return found;
+    } catch (error) {
+      recordSource(source.id, performance.now() - started, false);
+      throw error;
+    }
+  };
+  // Never tie another request to a caller's cancellation or retain oversized searches.
+  if (ctx.signal || limit > 100 || !isPublicTorrentSource(source)) return fetchResults();
+  let cache = publicSearches.get(ctx.http);
+  if (!cache) {
+    cache = createCache({ max: 256, ttlMs: PUBLIC_SEARCH_MS });
+    publicSearches.set(ctx.http, cache);
+  }
+  const key = JSON.stringify([source.id, query, limit]);
+  // Ranking and debrid checks mutate candidates. Even the first caller needs its own copy.
+  return structuredClone(await cache.getOrSet(key, PUBLIC_SEARCH_MS, fetchResults));
 }
 
 export async function collectCandidates(
@@ -99,24 +132,25 @@ export async function collectCandidates(
   // Adult queries also search the tube sites (yt-dlp) — in parallel with the other sources, behind
   // a hard deadline: the fan-out can run a minute cold, and a stream request must answer within the
   // search budget. Whatever finishes late still lands in the provider's 8-minute search cache.
-  const tubeScenes: Promise<AdultScene[]> = query.adult
-    ? (async () => {
-        const web = buildAdultProviders(config).find((provider) => provider.id === "web");
-        if (!web) return [];
-        try {
-          return await Promise.race([
-            web.search(query.title, sourceCtx, 12).catch((error) => {
-              ctx.logger.debug({ err: String(error) }, "adult web search failed");
-              return [] as AdultScene[];
-            }),
-            sleep(10_000).then(() => [] as AdultScene[]),
-          ]);
-        } catch (error) {
-          ctx.logger.debug({ err: String(error) }, "adult web search failed");
-          return [];
-        }
-      })()
-    : Promise.resolve([]);
+  const tubeScenes: Promise<AdultScene[]> =
+    query.adult && !opts.releasesOnly && !opts.skipTube
+      ? (async () => {
+          const web = buildAdultProviders(config).find((provider) => provider.id === "web");
+          if (!web) return [];
+          try {
+            return await Promise.race([
+              web.search(query.title, sourceCtx, 12).catch((error) => {
+                ctx.logger.debug({ err: String(error) }, "adult web search failed");
+                return [] as AdultScene[];
+              }),
+              sleep(10_000).then(() => [] as AdultScene[]),
+            ]);
+          } catch (error) {
+            ctx.logger.debug({ err: String(error) }, "adult web search failed");
+            return [];
+          }
+        })()
+      : Promise.resolve([]);
   // The visitor's own debrid libraries (opt-in via `library: true`) join the search as already
   // cached releases, so content they already downloaded can play without waiting on a download.
   const library: Promise<Candidate[]> =
@@ -131,19 +165,7 @@ export async function collectCandidates(
           return [] as Candidate[];
         })
       : Promise.resolve([]);
-  const settled = await Promise.allSettled(
-    calls.map(async ({ source, query: sourceQuery }) => {
-      const started = performance.now();
-      try {
-        const found = await source.search(sourceQuery, sourceCtx, perSourceLimit);
-        recordSource(source.id, performance.now() - started, true);
-        return found;
-      } catch (error) {
-        recordSource(source.id, performance.now() - started, false);
-        throw error;
-      }
-    }),
-  );
+  const settled = await Promise.allSettled(calls.map((call) => searchSource(call, sourceCtx, perSourceLimit)));
   const candidates: Candidate[] = [];
   settled.forEach((result, index) => {
     const call = calls[index];
@@ -164,9 +186,14 @@ export async function collectCandidates(
 }
 
 /** Full search: fan out, cache-check, rank. */
-export async function runSearch(config: Config, query: SearchQuery, ctx: SearchContext): Promise<Candidate[]> {
+export async function runSearch(
+  config: Config,
+  query: SearchQuery,
+  ctx: SearchContext,
+  opts: CollectOptions = {},
+): Promise<Candidate[]> {
   const filters = resolveFilters(config);
-  const candidates = await collectCandidates(config, query, ctx);
+  const candidates = await collectCandidates(config, query, ctx, opts);
   const providers = createDebridProviders(config);
   if (providers.length && candidates.length) {
     await checkCachedForCandidates(

@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import {
   hasEpisodeMarker,
@@ -217,6 +217,8 @@ export interface FileIndexSearchOptions {
   /** Skip this many ranked matches, for paging. */
   offset?: number;
   hoster?: string;
+  /** Only hosters this visitor can play. An empty set allows none. */
+  playableHosts?: ReadonlySet<HosterId>;
   minCoverage?: number;
   /** Only this resolution: "2160p", "1080p", "720p" or "sd" (anything lower or unknown). */
   quality?: string;
@@ -377,7 +379,7 @@ export function searchFileIndex(
   const coverageTokens = contentTokens.length ? contentTokens : tokens;
   const coverageSet = new Set(coverageTokens);
   const auxTokens = contentTokens.length ? tokens.filter((token) => !coverageSet.has(token)) : [];
-  const cacheId = [
+  const cacheId = JSON.stringify([
     phrase,
     limit,
     offset,
@@ -386,21 +388,23 @@ export function searchFileIndex(
     opts.quality ?? "",
     opts.kind ?? "",
     opts.lang ?? "",
-    opts.dedupe ? "dedupe" : "",
-  ].join("|");
+    opts.dedupe,
+    opts.playableHosts ? [...opts.playableHosts].sort() : null,
+  ]);
   const cached = searchResultCache.get(entries)?.get(cacheId);
   if (cached) return cached.slice();
   const run = (fuzzy: boolean) => {
     const scored: Array<{ entry: FileIndexEntry; score: number }> = [];
     for (const entry of entries) {
       if (opts.hoster && entry.hoster !== opts.hoster) continue;
+      if (opts.playableHosts && !opts.playableHosts.has(entry.hoster)) continue;
       const doc = docFor(entry);
       if (opts.kind && (opts.kind === "series") !== doc.series) continue;
-      if (!qualityMatches(doc, opts.quality) || !languageMatches(doc, entry, opts.lang)) continue;
+      if (!qualityMatches(doc, opts.quality)) continue;
       let hits = 0;
       for (const token of coverageTokens) hits += tokenScore(token, doc, fuzzy);
       const coverage = hits / coverageTokens.length;
-      if (coverage < minCoverage) continue;
+      if (coverage < minCoverage || !languageMatches(doc, entry, opts.lang)) continue;
       let auxHits = 0;
       for (const token of auxTokens) auxHits += tokenScore(token, doc, fuzzy);
       const aux = auxTokens.length ? (auxHits / auxTokens.length) * 0.05 : 0;
@@ -439,17 +443,22 @@ export function searchFileIndex(
   return result.slice();
 }
 
+export function matchesFileFilters(
+  entry: FileIndexEntry,
+  opts: Pick<FileIndexSearchOptions, "quality" | "kind" | "lang">,
+): boolean {
+  const doc = docFor(entry);
+  if (opts.kind && (opts.kind === "series") !== doc.series) return false;
+  return qualityMatches(doc, opts.quality) && languageMatches(doc, entry, opts.lang);
+}
+
 /** Entries matching only the quality/kind filters, for browsing without a query. */
 export function filterFileIndex(
   entries: FileIndexEntry[],
   opts: Pick<FileIndexSearchOptions, "quality" | "kind" | "lang">,
 ): FileIndexEntry[] {
   if (!opts.quality && !opts.kind && !opts.lang) return entries;
-  return entries.filter((entry) => {
-    const doc = docFor(entry);
-    if (opts.kind && (opts.kind === "series") !== doc.series) return false;
-    return qualityMatches(doc, opts.quality) && languageMatches(doc, entry, opts.lang);
-  });
+  return entries.filter((entry) => matchesFileFilters(entry, opts));
 }
 
 /** Parse a stored index file, tolerating old or partial files. */
@@ -505,6 +514,52 @@ export async function loadFileIndex(path = fileIndexPath()): Promise<FileIndexSt
   }
 }
 
+interface IndexReader {
+  path: string;
+  snapshot?: { stamp: string; state: FileIndexState; checkedAt: number };
+  pending?: Promise<FileIndexState>;
+}
+
+// One immutable snapshot for streams, catalogs and HTTP readers. The indexer still reads fresh
+// state with loadFileIndex. Replacing the reader detaches pending reads of an older generation.
+let reader: IndexReader | undefined;
+
+export function resetIndexSnapshot(): void {
+  reader = undefined;
+}
+
+async function readSnapshot(current: IndexReader): Promise<FileIndexState> {
+  try {
+    const file = await stat(current.path);
+    const stamp = [file.dev, file.ino, file.size, file.mtimeMs, file.ctimeMs].join(":");
+    if (current.snapshot?.stamp === stamp) {
+      current.snapshot.checkedAt = Date.now();
+      return current.snapshot.state;
+    }
+    const state = parseFileIndex(await readFile(current.path, "utf8"));
+    current.snapshot = { stamp, state, checkedAt: Date.now() };
+    return state;
+  } catch {
+    // A missing file must not keep serving removed links or poison a later successful read.
+    current.snapshot = undefined;
+    return { entries: [], updatedAt: 0 };
+  }
+}
+
+export function indexSnapshot(path = fileIndexPath()): Promise<FileIndexState> {
+  path = resolve(path);
+  if (reader?.path !== path) reader = { path };
+  const current = reader;
+  if (current.pending) return current.pending;
+  if (current.snapshot && Date.now() - current.snapshot.checkedAt < 30_000) {
+    return Promise.resolve(current.snapshot.state);
+  }
+  current.pending = readSnapshot(current).finally(() => {
+    current.pending = undefined;
+  });
+  return current.pending;
+}
+
 /** Write atomically so a crash cannot truncate the index. */
 export async function saveFileIndex(state: FileIndexState, path = fileIndexPath()): Promise<void> {
   const payload: FileIndexFile = { v: FILE_INDEX_VERSION, ...state };
@@ -512,6 +567,7 @@ export async function saveFileIndex(state: FileIndexState, path = fileIndexPath(
   const tmp = `${path}.${process.pid}.tmp`;
   await writeFile(tmp, JSON.stringify(payload), "utf8");
   await rename(tmp, path);
+  if (reader?.path === resolve(path)) resetIndexSnapshot();
 }
 
 export interface FileIndexOverview {

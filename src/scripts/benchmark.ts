@@ -84,18 +84,27 @@ const countArg = process.argv.find((arg) => arg.startsWith("--entries="));
 // Allow the QA spec's 20x current-index-size run (100k live cap -> 2M synthetic entries).
 const count = Math.max(1_000, Math.min(2_000_000, Number(countArg?.split("=")[1] ?? 100_000) || 100_000));
 console.log(`Quantum benchmark — ${count.toLocaleString()} synthetic index entries`);
-const entries = seededEntries(count);
-timed("index search cold (Lena Paul)", () => searchFileIndex(entries, "Lena Paul", { limit: 30 }));
-timed("index search warm same query", () => searchFileIndex(entries, "Lena Paul", { limit: 30 }));
-timed("index search warm new query", () => searchFileIndex(entries, "Brazzers Anal", { limit: 30 }));
-timed("index search language filter", () => searchFileIndex(entries, "Matrix", { limit: 30, lang: "fr" }));
-const pool = entries.filter((_, index) => index % 2 === 0);
-timed("filtered pool search cold", () => searchFileIndex(pool, "OnlyFans VR", { limit: 30 }));
-timed("filtered pool search warm", () => searchFileIndex(pool, "OnlyFans VR", { limit: 30 }));
-timed("merge existing + 5k incoming", () => mergeFileIndex(entries, seededEntries(5_000), FILE_INDEX_MAX_ENTRIES));
-timed("normalize 50k titles", () => {
-  for (let i = 0; i < Math.min(50_000, entries.length); i++) normalizeText(entries[i]?.title ?? "");
-});
-timed("parseReleaseName 20k titles", () => {
-  for (let i = 0; i < Math.min(20_000, entries.length); i++) parseReleaseName(entries[i]?.title ?? "");
-});
+if (process.argv.includes("--stremio")) {
+  const { benchmarkStremio } = await import("./benchmark-stremio.js");
+  await benchmarkStremio(count);
+} else {
+  benchmarkIndex();
+}
+
+function benchmarkIndex(): void {
+  const entries = seededEntries(count);
+  timed("index search cold (Lena Paul)", () => searchFileIndex(entries, "Lena Paul", { limit: 30 }));
+  timed("index search warm same query", () => searchFileIndex(entries, "Lena Paul", { limit: 30 }));
+  timed("index search warm new query", () => searchFileIndex(entries, "Brazzers Anal", { limit: 30 }));
+  timed("index search language filter", () => searchFileIndex(entries, "Matrix", { limit: 30, lang: "fr" }));
+  const pool = entries.filter((_, index) => index % 2 === 0);
+  timed("filtered pool search cold", () => searchFileIndex(pool, "OnlyFans VR", { limit: 30 }));
+  timed("filtered pool search warm", () => searchFileIndex(pool, "OnlyFans VR", { limit: 30 }));
+  timed("merge existing + 5k incoming", () => mergeFileIndex(entries, seededEntries(5_000), FILE_INDEX_MAX_ENTRIES));
+  timed("normalize 50k titles", () => {
+    for (let i = 0; i < Math.min(50_000, entries.length); i++) normalizeText(entries[i]?.title ?? "");
+  });
+  timed("parseReleaseName 20k titles", () => {
+    for (let i = 0; i < Math.min(20_000, entries.length); i++) parseReleaseName(entries[i]?.title ?? "");
+  });
+}

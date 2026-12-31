@@ -1,6 +1,5 @@
 import { VERSION } from "../version.js";
 import { timingSafeEqual } from "node:crypto";
-import { stat } from "node:fs/promises";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import {
   ConfigError,
@@ -82,15 +81,21 @@ import { RateLimiter, type RateGroup, rateGroupFor, rateLimitsFromEnv } from "./
 import { PAGE_CSP } from "./ui/layout.js";
 import { registerCompanionApi } from "./companion.js";
 import { APP_CSP, companionManifest, companionPage, companionServiceWorker } from "./companion-page.js";
-import { indexEntryTitle, isArchive, recentTitleKey, searchEntryTitle, searchFiles } from "../sources/files/index.js";
+import {
+  withoutArchives,
+  indexEntryTitle,
+  isArchive,
+  recentTitleKey,
+  searchEntryTitle,
+  searchFiles,
+} from "../sources/files/index.js";
 import {
   browseFileIndex,
   fileIndexOverview,
   filterFileIndex,
   fileIndexPath,
-  loadFileIndex,
+  indexSnapshot,
   searchFileIndex,
-  type FileIndexState,
 } from "../sources/files/index-store.js";
 import { hasIndexSources, refreshFileIndex } from "../sources/files/indexer.js";
 import { selectPresets } from "../sources/files/presets.js";
@@ -296,37 +301,9 @@ export function buildServer(opts: ServerOptions = {}): FastifyInstance {
 
   const indexFile = fileIndexPath();
   const presets = selectPresets(process.env.FILE_INDEX_PRESETS);
-  let indexState: FileIndexState | undefined;
-  let indexLoadedAt = 0;
-  let indexMtime: number | undefined;
+  const getIndex = () => indexSnapshot(indexFile);
   let indexTimer: ReturnType<typeof setInterval> | undefined;
   let initialRefresh: ReturnType<typeof setTimeout> | undefined;
-  const indexMtimeOf = async (): Promise<number | undefined> => {
-    try {
-      return (await stat(indexFile)).mtimeMs;
-    } catch {
-      return undefined;
-    }
-  };
-  const reloadIndexState = async (): Promise<FileIndexState> => {
-    indexState = await loadFileIndex(indexFile);
-    indexMtime = await indexMtimeOf();
-    indexLoadedAt = Date.now();
-    return indexState;
-  };
-  // Re-read periodically so an index built by `npm run index:files` in another
-  // process shows up without restarting the server. Keep the existing entry objects (and the
-  // per-entry search-doc cache) when the file has not changed; rebuilding 100k docs every 30 s
-  // caused multi-second cold searches.
-  const getIndex = async (): Promise<FileIndexState> => {
-    if (indexState && Date.now() - indexLoadedAt < 30_000) return indexState;
-    const mtime = await indexMtimeOf();
-    if (indexState && mtime !== undefined && mtime === indexMtime) {
-      indexLoadedAt = Date.now();
-      return indexState;
-    }
-    return reloadIndexState();
-  };
 
   // The last refresh, summarised per source, for the public index health view.
   let lastRefresh:
@@ -1227,7 +1204,7 @@ export function buildServer(opts: ServerOptions = {}): FastifyInstance {
       ...(lang ? { lang } : {}),
     };
     // Split archives cannot stream; hide them from search and browse like the catalogs do.
-    const visible = entriesForMode(state.entries, mode).filter((entry) => !isArchive(entry));
+    const visible = withoutArchives(entriesForMode(state.entries, mode));
     const browse = q
       ? undefined
       : browseFileIndex(
@@ -1330,14 +1307,11 @@ export function buildServer(opts: ServerOptions = {}): FastifyInstance {
       .toLowerCase();
     const { quality, kind, lang } = fileFilters(req);
     const state = await getIndex();
-    const safe = filterFileIndex(
-      entriesForMode(state.entries, "safe").filter((entry) => !isArchive(entry)),
-      {
-        ...(quality ? { quality } : {}),
-        ...(kind ? { kind } : {}),
-        ...(lang ? { lang } : {}),
-      },
-    );
+    const safe = filterFileIndex(withoutArchives(entriesForMode(state.entries, "safe")), {
+      ...(quality ? { quality } : {}),
+      ...(kind ? { kind } : {}),
+      ...(lang ? { lang } : {}),
+    });
     const items = (
       q
         ? searchFileIndex(safe, q, { limit: 100, ...(hosterFilter ? { hoster: hosterFilter } : {}) })
@@ -1572,12 +1546,14 @@ ${items
       });
       const state = await getIndex();
       const seen = new Set(live.map((item) => item.url).filter(Boolean));
-      const visible = entriesForMode(state.entries, mode).filter((entry) => !isArchive(entry));
-      const filtered = filterFileIndex(visible, {
-        ...(quality ? { quality } : {}),
-        ...(kind ? { kind } : {}),
-        ...(lang ? { lang } : {}),
-      });
+      const visible = withoutArchives(entriesForMode(state.entries, mode));
+      const filtered = q
+        ? visible
+        : filterFileIndex(visible, {
+            ...(quality ? { quality } : {}),
+            ...(kind ? { kind } : {}),
+            ...(lang ? { lang } : {}),
+          });
       const searchOpts = {
         limit: limit + 1,
         offset: sort === "newest" ? 0 : (apiPage - 1) * limit,
@@ -1732,7 +1708,7 @@ ${items
         indexFile,
         { presets },
       );
-      await reloadIndexState();
+      await getIndex();
       recordRefresh(report, started);
       sendJson(reply, report);
     } catch (error) {
@@ -1846,7 +1822,7 @@ ${items
           indexFile,
           { presets },
         );
-        await reloadIndexState();
+        await getIndex();
         recordRefresh(report, started);
         logger.info(
           { total: report.total, added: report.added, sources: report.sources.length },
@@ -1871,10 +1847,8 @@ ${items
       }, delayMs);
       initialRefresh.unref?.();
     };
-    void loadFileIndex(indexFile)
+    void getIndex()
       .then((state) => {
-        indexState = state;
-        indexLoadedAt = Date.now();
         const age = state.updatedAt ? Date.now() - state.updatedAt : Number.POSITIVE_INFINITY;
         schedule(state.entries.length && age < intervalMs ? Math.max(5_000, intervalMs - age) : 5_000);
       })

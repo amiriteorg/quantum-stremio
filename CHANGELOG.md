@@ -7,6 +7,22 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- Stremio streams, catalogs and file search now reuse the same validated file index across
+  unchanged refresh checks. Repeated public torrent searches share results for up to one minute.
+  Provider availability, user libraries and rankings stay separate.
+- Torrent and NZB catalogs skip web-only searches. Adult rows without a configured metadata
+  provider load covers on demand. Movie and adult catalogs run independent lookups in parallel.
+- File catalogs check account support and host filters before picking a mirror or paging.
+  FileJoker session cookies now enable indexed streams. New collection links with generic
+  labels use descriptive filenames when available.
+
+### Fixed
+
+- Direct requests to the adult search and recent catalogs now return empty results when adult
+  mode is disabled, without contacting any sources.
+
 ## [1.13.11] - 2026-12-18
 
 ### Fixed
