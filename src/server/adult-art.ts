@@ -1,6 +1,7 @@
 import { cacheKey, createCache } from "../core/cache.js";
 import type { HttpClient } from "../core/http.js";
 import { normalizeText } from "../core/title.js";
+import { detectAdultRelease } from "../core/adult-detect.js";
 import { shortHash } from "../core/tokens.js";
 import type { Config, Logger } from "../core/types.js";
 import { metadataProviders } from "../sources/index.js";
@@ -51,6 +52,22 @@ export function adultArtQuery(releaseTitle: string): string | undefined {
     .trim();
   if (cleaned.length < 2) return undefined;
   return cleaned.slice(0, 120);
+}
+
+/** Queries for the keyless PornDD fallback, broadest last (release title, then performer/title tails). */
+export function adultArtQueries(releaseTitle: string): string[] {
+  const primary = adultArtQuery(releaseTitle);
+  if (!primary) return [];
+  const out = [primary];
+  const words = primary.split(/\s+/).filter(Boolean);
+  if (words.length > 2) out.push(words.slice(-2).join(" "));
+  const studio = detectAdultRelease(releaseTitle).studio;
+  if (studio) {
+    const lower = studio.toLowerCase();
+    const rest = words.filter((word) => word.toLowerCase() !== lower).join(" ");
+    if (rest.split(/\s+/).length >= 2) out.push(rest);
+  }
+  return [...new Set(out.filter((query) => query.length >= 2))].slice(0, 3);
 }
 
 function providerSignature(config: Config): string {
@@ -127,29 +144,32 @@ export async function findAdultArt(
       }
     }
 
-    // Keyless fallback: PornDD's search cards already carry a scene thumbnail.
+    // Keyless fallback: PornDD's search cards already carry a scene thumbnail. Try the full title
+    // first, then shorter performer/title tails so date codes and studio prefixes do not hide a match.
     if (config.files?.enabled !== false && config.files?.porndd !== false) {
-      try {
-        const hits = await pornddSource.search(
-          { type: "movie", title: query, adult: true },
-          { ...baseCtx, signal: boundedSignal(signal, 3_500) },
-          3,
-        );
-        const hit = hits.find((candidate) => Boolean(candidate.poster));
-        if (hit?.poster) {
-          const art: AdultArt = {
-            poster: hit.poster,
-            source: "porndd",
-            ...(hit.description ? { description: hit.description } : {}),
-            ...(hit.site ? { site: hit.site } : {}),
-            ...(hit.tags?.length ? { tags: hit.tags } : {}),
-            ...(hit.year ? { year: hit.year } : {}),
-          };
-          artCache.set(key, art);
-          return art;
+      for (const pornddQuery of adultArtQueries(releaseTitle)) {
+        try {
+          const hits = await pornddSource.search(
+            { type: "movie", title: pornddQuery, adult: true },
+            { ...baseCtx, signal: boundedSignal(signal, 2_800) },
+            3,
+          );
+          const hit = hits.find((candidate) => Boolean(candidate.poster));
+          if (hit?.poster) {
+            const art: AdultArt = {
+              poster: hit.poster,
+              source: "porndd",
+              ...(hit.description ? { description: hit.description } : {}),
+              ...(hit.site ? { site: hit.site } : {}),
+              ...(hit.tags?.length ? { tags: hit.tags } : {}),
+              ...(hit.year ? { year: hit.year } : {}),
+            };
+            artCache.set(key, art);
+            return art;
+          }
+        } catch (error) {
+          logger.debug({ err: String(error), query: pornddQuery }, "adult art PornDD lookup failed");
         }
-      } catch (error) {
-        logger.debug({ err: String(error), query }, "adult art PornDD lookup failed");
       }
     }
 
