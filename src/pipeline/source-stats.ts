@@ -5,7 +5,17 @@
  * indexers, Easynews and file feeds are private to them and never appear here.
  */
 
-const PUBLIC_SOURCES = new Set(["apibay", "knaben", "yts", "eztv", "torrentscsv", "nyaa", "archive", "index"]);
+const PUBLIC_SOURCES = new Set([
+  "apibay",
+  "bitsearch",
+  "knaben",
+  "yts",
+  "eztv",
+  "torrentscsv",
+  "nyaa",
+  "archive",
+  "index",
+]);
 
 interface Stat {
   requests: number;

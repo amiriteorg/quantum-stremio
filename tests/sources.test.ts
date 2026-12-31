@@ -615,6 +615,31 @@ test("Newznab and BitSearch paginate when more results are requested", async () 
   );
 });
 
+test("bitsearch fails fast after a timeout instead of stalling every search", async () => {
+  const { bitsearchSource, resetBitsearchCooldownForTests } = await import("../src/sources/torrent/bitsearch.js");
+  resetBitsearchCooldownForTests();
+  let calls = 0;
+  let seenTimeout: number | undefined;
+  let seenRetries: number | undefined;
+  const http = fakeHttp((_url, opts) => {
+    calls += 1;
+    seenTimeout = opts?.timeoutMs;
+    seenRetries = opts?.retries;
+    throw new Error("timeout");
+  });
+  try {
+    await assert.rejects(() => bitsearchSource.search({ type: "movie", title: "The Matrix" }, ctx(http), 5));
+    assert.equal(seenTimeout, 4_000);
+    assert.equal(seenRetries, 0, "one bounded attempt, no default retry");
+    const started = Date.now();
+    await assert.rejects(() => bitsearchSource.search({ type: "movie", title: "The Matrix" }, ctx(http), 5));
+    assert.equal(calls, 1, "second search is skipped during the cooldown");
+    assert.ok(Date.now() - started < 100, "cooldown failure returns immediately");
+  } finally {
+    resetBitsearchCooldownForTests();
+  }
+});
+
 test("bitsearch source maps infohashes and keeps adult categories apart", async () => {
   const { bitsearchSource } = await import("../src/sources/torrent/bitsearch.js");
   let seenUrl = "";
