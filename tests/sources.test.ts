@@ -632,9 +632,9 @@ test("bitsearch fails fast after a timeout instead of stalling every search", as
     assert.equal(seenTimeout, 4_000);
     assert.equal(seenRetries, 0, "one bounded attempt, no default retry");
     const started = Date.now();
-    await assert.rejects(() => bitsearchSource.search({ type: "movie", title: "The Matrix" }, ctx(http), 5));
+    assert.deepEqual(await bitsearchSource.search({ type: "movie", title: "The Matrix" }, ctx(http), 5), []);
     assert.equal(calls, 1, "second search is skipped during the cooldown");
-    assert.ok(Date.now() - started < 100, "cooldown failure returns immediately");
+    assert.ok(Date.now() - started < 100, "cooldown returns immediately");
   } finally {
     resetBitsearchCooldownForTests();
   }

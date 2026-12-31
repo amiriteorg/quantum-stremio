@@ -51,7 +51,7 @@ export const bitsearchSource: Source = {
     if (ctx.config.torrent?.bitsearch === false) return [];
     // BitSearch has been flaky/hanging; a failed lookup opens a short circuit breaker so one bad
     // source cannot add ~24 s to every stream request while it recovers.
-    if (Date.now() < unavailableUntil) throw new Error("BitSearch unavailable (cooldown)");
+    if (Date.now() < unavailableUntil) return [];
     try {
       const out: Candidate[] = [];
       const seen = new Set<string>();
