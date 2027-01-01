@@ -841,3 +841,35 @@ test("TorBox leaves throttled batches unknown, without retrying before Retry-Aft
   assert.equal(http.calls.length, 1);
   assert.equal(http.calls[0]?.opts?.retries, 0);
 });
+
+test("TorBox accepts file ID zero for torrent, NZB and web playback", async (t) => {
+  const { webDownloadLink } = await import("../src/debrid/torbox.js");
+  for (const kind of ["torrents", "usenet", "webdl"]) {
+    await t.test(kind, async () => {
+      resetTorboxCachesForTests();
+      const http = jsonHttp((url) => {
+        if (url.includes("/mylist"))
+          return {
+            success: true,
+            data: [{ id: 8, hash: "a".repeat(40), download_finished: true, files: [{ id: 0, name: "Film.mkv" }] }],
+          };
+        if (url.includes("/requestdl")) {
+          assert.equal(new URL(url).searchParams.get("file_id"), "0");
+          return { success: true, data: "https://cdn.example/Film.mkv" };
+        }
+        return { success: true, data: { id: 8 } };
+      });
+      const account = ctx(http, "zero-" + kind);
+      const item = candidate();
+      if (kind === "usenet") {
+        item.protocol = "nzb";
+        item.nzbUrl = "https://index.example/file.nzb";
+      }
+      const result =
+        kind === "webdl"
+          ? await webDownloadLink(account, "https://host.example/file")
+          : await torboxProvider.resolve(item, { type: "movie", title: "Film" }, account, { timeoutMs: 10000 });
+      assert.equal(result?.url, "https://cdn.example/Film.mkv");
+    });
+  }
+});

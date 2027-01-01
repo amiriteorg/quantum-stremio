@@ -8,7 +8,14 @@ import {
   resolveWithFallback,
 } from "../debrid/index.js";
 import { resolveWebUrl, webHeaders } from "../sources/adult/web.js";
-import { hosterHasLogin, hosterLabel, hosterNeedsDebrid, resolveHoster } from "../sources/hosters/index.js";
+import { PlaybackAccessError } from "../core/playback-access.js";
+import {
+  filejokerChallenged,
+  hosterHasLogin,
+  hosterLabel,
+  hosterNeedsDebrid,
+  resolveHoster,
+} from "../sources/hosters/index.js";
 import { webdavAuthHeaders } from "../sources/files/webdav.js";
 import { easynewsAuth, isEasynewsUrl } from "../sources/easynews.js";
 
@@ -67,6 +74,7 @@ export async function resolveCandidate(
       }
       // A premium host with a working login or debrid never reaches here; falling through to
       // yt-dlp on the hoster's HTML page only adds a slow failure. Say what to fix instead.
+      if (hoster === "filejoker" && filejokerChallenged(config)) throw new PlaybackAccessError("filejoker");
       if (hosterNeedsDebrid(hoster)) {
         const label = hosterLabel(hoster);
         throw new Error(

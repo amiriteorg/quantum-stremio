@@ -271,7 +271,7 @@ export function hosterHasLogin(hoster: string | undefined, config: Config): bool
     return Boolean(
       hosters?.filejoker?.apiKey ||
         hosters?.filejoker?.cookie ||
-        (hosters?.filejoker?.user && hosters?.filejoker?.password),
+        (hosters?.filejoker?.user && hosters?.filejoker?.password && !filejokerChallenged(config)),
     );
   }
   if (hoster === "keep2share") return Boolean(hosters?.keep2share?.user && hosters?.keep2share?.password);
@@ -449,13 +449,23 @@ export function hosterLabel(id: string | undefined): string {
 const resolveCache = createCache<HosterResolved | undefined>({ max: 800, ttlMs: 20 * 60_000 });
 /** K2S/TezFiles auth tokens are reusable across links for the same credentials. */
 const keep2shareAuthCache = createCache<{ token: string }>({ max: 64, ttlMs: 30 * 60_000 });
-/** FileJoker browser sessions (xfss cookie) survive longer than one link resolve. */
+/** Pause only the password login that encountered a CAPTCHA. */
+const filejokerChallenges = createCache<true>({ max: 256, ttlMs: 120_000 });
+
+export function filejokerChallenged(config: Config): boolean {
+  const account = config.files?.hosters?.filejoker;
+  return Boolean(
+    account?.user && account.password && filejokerChallenges.get(shortHash(`${account.user}\0${account.password}`, 32)),
+  );
+}
+
 const filejokerSessionCache = createCache<{ cookieHeader: string }>({ max: 64, ttlMs: 25 * 60_000 });
 
 /** Test hook: clear per-account hoster caches. */
 export function resetHosterCachesForTests(): void {
   resolveCache.clear();
   keep2shareAuthCache.clear();
+  filejokerChallenges.clear();
   filejokerSessionCache.clear();
 }
 
@@ -601,7 +611,7 @@ async function filejokerResolve(url: URL, ctx: HosterResolveContext): Promise<Ho
     const resolved = await filejokerCookieResolve(url, ctx, credentials.cookie).catch(() => undefined);
     if (resolved) return resolved;
   }
-  if (credentials?.user && credentials.password) {
+  if (credentials?.user && credentials.password && !filejokerChallenged(ctx.config)) {
     return await filejokerAccountResolve(url, ctx, credentials.user, credentials.password).catch(() => undefined);
   }
   return undefined;
@@ -975,6 +985,7 @@ async function filejokerAccountResolve(
     pageUrl,
   );
   if (login.captcha) {
+    filejokerChallenges.set(shortHash(`${user}\0${password}`, 32), true);
     log?.warn(
       {
         hoster: "filejoker",

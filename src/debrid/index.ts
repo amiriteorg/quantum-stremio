@@ -10,7 +10,7 @@ import { realDebridProvider, unrestrictWebLink } from "./realdebrid.js";
 import { torboxProvider, webDownloadLink } from "./torbox.js";
 import { premiumizeProvider, premiumizeWebLink } from "./premiumize.js";
 import { supportsCandidate, type DebridContext, type DebridProvider } from "./types.js";
-import type { HttpClient } from "../core/http.js";
+import { HttpError, type HttpClient } from "../core/http.js";
 
 const PROVIDERS: Record<DebridId, DebridProvider> = {
   realdebrid: realDebridProvider,
@@ -158,8 +158,8 @@ export async function resolveWithFallback(
         ctx.logger.warn(
           {
             provider: id,
-            candidate: candidate.title.slice(0, 100),
-            err: error instanceof Error ? error.message : String(error),
+            protocol: candidate.protocol,
+            status: error instanceof HttpError ? error.status : undefined,
           },
           "debrid resolve failed",
         );

@@ -1,4 +1,6 @@
 import { createCache, cacheKey } from "../core/cache.js";
+import { shortHash } from "../core/tokens.js";
+import { PlaybackAccessError } from "../core/playback-access.js";
 import { HttpError } from "../core/http.js";
 import { pace } from "../core/pacer.js";
 import { extractHashFromMagnet, isVideoFile, pickVideoFile, sleep } from "../core/util.js";
@@ -6,6 +8,13 @@ import type { CachedFile, CachedResult, Candidate, ResolvedLink, SearchQuery } f
 import type { DebridContext, DebridProvider, DebridResolveOptions } from "./types.js";
 
 const BASE = "https://api.torbox.app/v1/api";
+
+// A rejected credential should not generate a fresh failure on every card or cache batch.
+const rejected = createCache<true>({ max: 1000, ttlMs: 120_000 });
+
+export function torboxRejected(key?: string): boolean {
+  return Boolean(key && rejected.get(shortHash(key, 32)));
+}
 
 const linkCache = createCache<ResolvedLink>({ max: 1200, ttlMs: 2.5 * 60 * 60_000 });
 const materialCache = createCache<{ id: string }>({ max: 1000, ttlMs: 24 * 60 * 60_000 });
@@ -50,6 +59,7 @@ async function request<T>(
   path: string,
   init: { method?: string; body?: BodyInit; timeoutMs?: number } = {},
 ): Promise<T> {
+  if (torboxRejected(ctx.key)) throw new PlaybackAccessError("torbox");
   const url = `${BASE}${path}`;
   const send = () =>
     ctx.http.json<TorboxEnvelope<T>>(url, {
@@ -70,13 +80,13 @@ async function request<T>(
     // TorBox answers 429/503 with `Retry-After`; one short retry keeps a search from failing.
     const retry = error instanceof HttpError ? error.retryAfterMs() : undefined;
     const retriable = error instanceof HttpError && (error.status === 429 || error.status === 503);
-    if (!retriable || ctx.signal?.aborted || (retry ?? 0) > 2_000) throw describeError(error);
+    if (!retriable || ctx.signal?.aborted || (retry ?? 0) > 2_000) throw describeError(error, ctx.key);
     await sleep(retry ?? 400, ctx.signal);
     await pace(`tb:${ctx.key}`, interval);
     try {
       envelope = await send();
     } catch (retryError) {
-      throw describeError(retryError);
+      throw describeError(retryError, ctx.key);
     }
   }
   if (envelope.success === false) {
@@ -85,8 +95,12 @@ async function request<T>(
   return (envelope.data ?? envelope) as T;
 }
 
-function describeError(error: unknown): unknown {
+function describeError(error: unknown, key: string): unknown {
   if (!(error instanceof HttpError)) return error;
+  if (error.status === 401) {
+    rejected.set(shortHash(key, 32), true);
+    return new PlaybackAccessError("torbox");
+  }
   let parsed: { error?: unknown; detail?: unknown; message?: unknown };
   try {
     parsed = JSON.parse(error.body) as { error?: unknown; detail?: unknown; message?: unknown };
@@ -95,15 +109,6 @@ function describeError(error: unknown): unknown {
   }
   const value = parsed.detail ?? parsed.error ?? parsed.message;
   const apiError = typeof value === "string" && value.trim() ? value.trim().slice(0, 120) : undefined;
-  if (error.status === 401) {
-    return new HttpError(
-      `TorBox: key rejected or expired — check or renew your TorBox API key${apiError ? ` (${apiError})` : ""}`,
-      error.status,
-      error.body,
-      error.url,
-      error.headers,
-    );
-  }
   if (!apiError) return error;
   return new HttpError(
     `TorBox: ${apiError} (HTTP ${error.status})`,
@@ -260,6 +265,7 @@ async function resolveTorrent(
   try {
     known = (await myList(ctx)).find((entry) => entry.hash?.toLowerCase() === hash);
   } catch (error) {
+    if (error instanceof PlaybackAccessError) throw error;
     // Do not fall through to a blind add when the account list could not be read: that can
     // create duplicate torrents. Only a cached material id from this process may continue.
     if (!materialCache.get(cacheKey(["tb-mat", ctx.key, hash]))?.id) {
@@ -277,7 +283,7 @@ async function resolveTorrent(
   const ready = known && isReady(known) && known.files?.length ? known : await waitTorrent(ctx, id, deadline);
   const files = filesFrom(ready).length ? filesFrom(ready) : (cachedFiles.get(hash) ?? []).map(toCachedFile);
   const picked = pickVideoFile(files, query);
-  if (!picked?.file.id) throw new Error("TorBox torrent contains no video files");
+  if (picked?.file.id == null) throw new Error("TorBox torrent contains no video files");
   const url = await requestDownload(ctx, "torrents", id, String(picked.file.id), true);
   const resolved: ResolvedLink = {
     url,
@@ -341,7 +347,15 @@ async function resolveUsenet(
   ctx: DebridContext,
   opts: DebridResolveOptions,
 ): Promise<ResolvedLink> {
-  const cacheId = cacheKey(["tb-usenet", ctx.key, candidate.nzbUrl, query.season, query.episode, opts.fileHint]);
+  const cacheId = cacheKey([
+    "tb-usenet",
+    ctx.key,
+    ctx.clientIp,
+    candidate.nzbUrl,
+    query.season,
+    query.episode,
+    opts.fileHint,
+  ]);
   const cached = linkCache.get(cacheId);
   if (cached) return cached;
   const deadline = Date.now() + Math.max(20_000, opts.timeoutMs);
@@ -349,7 +363,7 @@ async function resolveUsenet(
   if (!id) throw new Error("TorBox did not return a usenet id");
   const ready = await waitUsenet(ctx, id, deadline);
   const picked = pickVideoFile(filesFrom(ready), query);
-  if (!picked?.file.id) throw new Error("TorBox usenet download contains no video files");
+  if (picked?.file.id == null) throw new Error("TorBox usenet download contains no video files");
   const url = await requestDownload(ctx, "usenet", id, String(picked.file.id), true);
   const resolved: ResolvedLink = {
     url,
@@ -409,7 +423,7 @@ export async function webDownloadLink(
       if (isReady(item)) {
         const picked = pickVideoFile(filesFrom(item), { title: "" });
         const file = picked?.file ?? filesFrom(item)[0];
-        if (!file?.id) throw new Error("TorBox web download contains no files");
+        if (file?.id == null) throw new Error("TorBox web download contains no files");
         const url = await requestWebDownload(ctx, id, String(file.id));
         return {
           url,
@@ -503,6 +517,7 @@ export const torboxProvider: DebridProvider = {
 };
 
 export function resetTorboxCachesForTests(): void {
+  rejected.clear();
   linkCache.clear();
   materialCache.clear();
   listCache.clear();

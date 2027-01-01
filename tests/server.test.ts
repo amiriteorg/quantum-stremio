@@ -1577,3 +1577,265 @@ test("safe pages keep their ordering across the hidden-count window", async () =
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("rejected TorBox accounts get repair guidance, never P2P, and a different key plays", async () => {
+  const { HttpError } = await import("../src/core/http.js");
+  const { seal } = await import("../src/core/tokens.js");
+  const { packReleaseMeta } = await import("../src/addon/ids.js");
+  const { parseReleaseName } = await import("../src/core/title.js");
+  const { resetTorboxCachesForTests } = await import("../src/debrid/torbox.js");
+  const { encodeConfig } = await import("../src/core/config.js");
+  const title = "Harbor.2024.1080p.mkv";
+  const k = {
+    key: "t:fixture",
+    protocol: "torrent" as const,
+    title,
+    sourceId: "test",
+    sourceLabel: "Test",
+    parsed: parseReleaseName(title),
+    infoHash: "e".repeat(40),
+  };
+  const make = (key: string) =>
+    normalizeConfig({
+      debrid: { torbox: key },
+      files: { enabled: false },
+      playback: { autoCache: false, downloads: false },
+      torrent: {
+        apibay: false,
+        knaben: false,
+        bitsearch: false,
+        yts: false,
+        torrentscsv: false,
+        archive: false,
+        nyaa: false,
+        eztv: false,
+      },
+    });
+  const bad = make("denied-account");
+  let deniedCalls = 0;
+  const http = fakeHttp((url, opts) => {
+    if (!url.includes("api.torbox.app")) return {};
+    if (opts?.headers?.authorization === "Bearer denied-account") {
+      deniedCalls++;
+      throw new HttpError("rejected", 401, '{"detail":"sensitive-detail"}', url);
+    }
+    if (url.includes("/mylist"))
+      return {
+        success: true,
+        data: [{ id: 1, hash: k.infoHash, download_finished: true, files: [{ id: 0, name: title }] }],
+      };
+    if (url.includes("/requestdl")) return { success: true, data: "https://cdn.example/Harbor.mkv" };
+    return { success: true, data: [] };
+  });
+  const app = buildServer({ http, logger, envConfig: normalizeConfig({}), prefetch: false });
+  try {
+    const token = seal({ m: "s", c: bad, q: { type: "movie", title: "Harbor" }, k });
+    const failed = await app.inject({ url: "/p/" + token });
+    assert.equal(failed.statusCode, 403);
+    assert.match(failed.body, /TorBox.*Configure/);
+    assert.doesNotMatch(failed.body, /sensitive-detail|denied-account/);
+    const list = async (key: string) =>
+      (
+        await app.inject({ url: "/" + encodeConfig(make(key)) + "/stream/movie/" + packReleaseMeta(k) + ".json" })
+      ).json().streams;
+    const rejected = await list("denied-account");
+    assert.equal(rejected.length, 1);
+    assert.match(rejected[0].externalUrl, /\/configure$/);
+    assert.equal(rejected[0].infoHash, undefined);
+    assert.equal(rejected[0].url, undefined);
+    assert.equal(deniedCalls, 1);
+    const mixed = make("denied-account");
+    mixed.debrid.debridlink = "backup-account";
+    const fallback = (
+      await app.inject({ url: "/" + encodeConfig(mixed) + "/stream/movie/" + packReleaseMeta(k) + ".json" })
+    ).json().streams;
+    const { open } = await import("../src/core/tokens.js");
+    const payload = open<{ c: typeof mixed }>(fallback[0].url.split("/p/")[1]);
+    assert.deepEqual(payload.c.debrid, { debridlink: "backup-account" });
+    const working = await list("working-account");
+    const play = await app.inject({ url: new URL(working[0].url).pathname });
+    assert.equal(play.statusCode, 302);
+    assert.equal(play.headers.location, "https://cdn.example/Harbor.mkv");
+  } finally {
+    await app.close();
+    resetTorboxCachesForTests();
+  }
+});
+
+test("an NZB catalog row never emits a torrent play token without a magnet or hash", async () => {
+  const { packReleaseMeta } = await import("../src/addon/ids.js");
+  const { handleStream } = await import("../src/addon/stream.js");
+  const { parseReleaseName } = await import("../src/core/title.js");
+  const { open } = await import("../src/core/tokens.js");
+  const title = "Harbor.2024.1080p.mkv";
+  const id = packReleaseMeta({
+    key: "nzb:x",
+    protocol: "nzb",
+    sourceId: "newznab",
+    sourceLabel: "NZB/Test",
+    title,
+    parsed: parseReleaseName(title),
+    nzbUrl: "https://index.example/private.nzb",
+  });
+  const cfg = normalizeConfig({
+    debrid: { torbox: "nzb-test" },
+    newznab: [{ name: "Test", url: "https://index.example/api", key: "test" }],
+    files: { enabled: false },
+    playback: { autoCache: false, downloads: false },
+  });
+  const http = fakeHttp(() => ({}));
+  http.text = async (url) => ({
+    status: 200,
+    url,
+    headers: new Headers(),
+    body: url.includes("index.example")
+      ? `<rss><channel><item><title>${title}</title><guid>x</guid><link>https://index.example/fresh.nzb</link><size>900000000</size></item></channel></rss>`
+      : "",
+  });
+  const { streams } = await handleStream(cfg, "movie", id, { http, logger, baseUrl: "https://example.test" });
+  const rows = streams.map((s) => open<{ k: { protocol: string; nzbUrl?: string } }>(s.url!.split("/p/")[1]!).k);
+  assert.deepEqual(
+    rows.map((k) => k.protocol),
+    ["nzb"],
+  );
+  assert.equal(rows[0]?.nzbUrl, "https://index.example/fresh.nzb");
+});
+
+test("FileJoker CAPTCHA pauses only the challenged password and offers a host page", async () => {
+  const { hosterHasLogin, resetHosterCachesForTests } = await import("../src/sources/hosters/index.js");
+  const { seal } = await import("../src/core/tokens.js");
+  const { parseReleaseName } = await import("../src/core/title.js");
+  const { packReleaseMeta } = await import("../src/addon/ids.js");
+  const { encodeConfig } = await import("../src/core/config.js");
+  const title = "Harbor.2024.1080p.mkv";
+  const k = {
+    protocol: "web" as const,
+    hoster: "filejoker",
+    webUrl: "https://filejoker.net/abcdef123456/Harbor.mkv",
+    title,
+    parsed: parseReleaseName(title),
+    key: "web:fixture",
+    sourceId: "test",
+    sourceLabel: "Test",
+  };
+  const make = (user: string, cookie?: string) =>
+    normalizeConfig({
+      files: { hosters: { filejoker: { user, password: "test", cookie } } },
+      playback: { autoCache: false },
+    });
+  const config = make("one");
+  const http = fakeHttp(() => ({}));
+  let posts = 0;
+  http.raw = async (url, opts) => {
+    if (url.endsWith("/login") && opts?.method === "POST") posts++;
+    return new Response('<div data-status="bad" data-captcha="yes"></div>');
+  };
+  const app = buildServer({ http, logger, envConfig: normalizeConfig({}), prefetch: false });
+  try {
+    const path = "/p/" + seal({ c: config, q: { type: "movie", title: "Harbor" }, k, m: "s" });
+    for (let i = 0; i < 2; i++) {
+      const reply = await app.inject({ url: path });
+      assert.equal(reply.statusCode, 403);
+      assert.match(reply.body, /FileJoker.*CAPTCHA/);
+    }
+    assert.equal(posts, 1);
+    assert.equal(hosterHasLogin("filejoker", make("two")), true);
+    assert.equal(hosterHasLogin("filejoker", make("one", "xfss=fixture")), true);
+    const rows = (
+      await app.inject({ url: "/" + encodeConfig(config) + "/stream/movie/" + packReleaseMeta(k) + ".json" })
+    ).json().streams;
+    assert.equal(rows[0]?.externalUrl, k.webUrl);
+    assert.match(rows[0]?.title, /CAPTCHA/);
+  } finally {
+    await app.close();
+    resetHosterCachesForTests();
+  }
+});
+
+test("cached alternatives lead an uncached catalog torrent and cached-only mode excludes it", async () => {
+  const { handleStream } = await import("../src/addon/stream.js");
+  const { packReleaseMeta } = await import("../src/addon/ids.js");
+  const { parseReleaseName } = await import("../src/core/title.js");
+  const { open } = await import("../src/core/tokens.js");
+  const title = "Quiet.Harbor.2024.1080p.mkv";
+  const hash = "a".repeat(40);
+  const cached = "b".repeat(40);
+  const id = packReleaseMeta({
+    protocol: "torrent",
+    key: "t:" + hash,
+    infoHash: hash,
+    title,
+    parsed: parseReleaseName(title),
+    sourceId: "test",
+    sourceLabel: "Test",
+  });
+  const http = fakeHttp((url) => {
+    if (url.includes("apibay.org"))
+      return [{ id: "1", name: title, info_hash: cached, seeders: 100, size: 900000000, category: 201 }];
+    if (url.includes("/checkcached")) return { success: true, data: url.includes(cached) ? [{ hash: cached }] : [] };
+    return {};
+  });
+  for (const requireCached of [false, true]) {
+    const cfg = normalizeConfig({
+      debrid: { torbox: "fixed-test" },
+      files: { enabled: false },
+      playback: { autoCache: false, downloads: false },
+      filters: { requireCached },
+    });
+    const { streams } = await handleStream(cfg, "movie", id, { http, logger, baseUrl: "https://example.test" });
+    const hashes = streams.map((s) => open<{ k: { infoHash: string } }>(s.url!.split("/p/")[1]!).k.infoHash);
+    assert.deepEqual(hashes, requireCached ? [cached] : [cached, hash]);
+  }
+});
+
+test("concurrent play probes share one resolution only for the same token and client IP", async () => {
+  const { seal } = await import("../src/core/tokens.js");
+  const { parseReleaseName } = await import("../src/core/title.js");
+  const { resetTorboxCachesForTests } = await import("../src/debrid/torbox.js");
+  const title = "Harbor.2024.1080p.mkv";
+  const k = {
+    protocol: "torrent",
+    key: "t:fixture",
+    infoHash: "9".repeat(40),
+    title,
+    parsed: parseReleaseName(title),
+    cachedBy: ["torbox"],
+    sourceId: "test",
+    sourceLabel: "Test",
+  };
+  const config = normalizeConfig({ debrid: { torbox: "probe-test" } });
+  const path = "/p/" + seal({ c: config, q: { type: "movie", title: "Harbor" }, k, m: "s" });
+  const issued: string[] = [];
+  const http = fakeHttp((url) => {
+    if (url.includes("/mylist"))
+      return {
+        success: true,
+        data: [{ id: 7, hash: k.infoHash, download_finished: true, files: [{ id: 3, name: title }] }],
+      };
+    if (url.includes("/requestdl")) {
+      const ip = new URL(url).searchParams.get("user_ip") ?? "server";
+      issued.push(ip);
+      return { success: true, data: "https://cdn.example/" + ip };
+    }
+    throw new Error("unexpected request");
+  });
+  const app = buildServer({ http, logger, envConfig: normalizeConfig({}), prefetch: false, trustProxy: false });
+  try {
+    const ips = ["192.0.2.1", "192.0.2.1", "192.0.2.2"];
+    const replies = await Promise.all(
+      ips.map((remoteAddress, i) => app.inject({ method: i === 0 ? "HEAD" : "GET", url: path, remoteAddress })),
+    );
+    for (const [i, r] of replies.entries()) {
+      assert.equal(r.statusCode, 302);
+      assert.equal(r.headers.location, "https://cdn.example/" + ips[i]);
+    }
+    assert.deepEqual(issued.sort(), ["192.0.2.1", "192.0.2.2"]);
+    const download = await app.inject({ url: path.replace("/p/", "/d/"), remoteAddress: "192.0.2.1" });
+    assert.equal(download.statusCode, 302);
+    assert.match(download.headers.location!, /\/x\//);
+    assert.equal(issued.at(-1), "server");
+  } finally {
+    await app.close();
+    resetTorboxCachesForTests();
+  }
+});

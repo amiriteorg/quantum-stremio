@@ -174,8 +174,8 @@ export async function handleProxy(req: FastifyRequest, reply: FastifyReply, deps
   let upstream: Response;
   try {
     upstream = await fetchKeepingAuth(deps.http, payload.u, headers, payload.pv === true);
-  } catch (error) {
-    deps.logger.warn({ err: String(error), url: payload.u }, "proxy upstream failed");
+  } catch {
+    deps.logger.warn({}, "proxy upstream failed");
     reply.code(502).send("Upstream fetch failed");
     return;
   }
@@ -231,7 +231,7 @@ export async function handleProxy(req: FastifyRequest, reply: FastifyReply, deps
   reply.raw.writeHead(upstream.status, out);
   pipeline(Readable.fromWeb(upstream.body as never), reply.raw, (error) => {
     if (error) {
-      deps.logger.debug({ err: String(error), url: payload.u }, "proxy stream ended early");
+      deps.logger.debug({}, "proxy stream ended early");
       reply.raw.destroy();
     }
   });

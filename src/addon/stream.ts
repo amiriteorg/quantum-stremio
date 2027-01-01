@@ -10,6 +10,7 @@ import type {
   SearchQuery,
 } from "../core/types.js";
 import type { HttpClient } from "../core/http.js";
+import { candidateLooksPlayable } from "../core/scoring.js";
 import { seal } from "../core/tokens.js";
 import { looksAdult, parseReleaseName, queryCoverage, significantTokens } from "../core/title.js";
 import { languageBadge } from "../core/languages.js";
@@ -20,11 +21,18 @@ import { runSearch } from "../pipeline/search.js";
 import { buildAdultProviders } from "../sources/index.js";
 import { providerBadge } from "../debrid/types.js";
 import { checkCachedForCandidates, createDebridProviders } from "../debrid/index.js";
+import { torboxRejected } from "../debrid/torbox.js";
 import { scheduleWarmCache } from "../debrid/warm.js";
 import type { AdultScene } from "../sources/types.js";
 import { parseStremioId, unpackReleaseMeta } from "./ids.js";
 import { unpackWebScene } from "../sources/adult/tpdb.js";
-import { hosterHasLogin, hosterLabel, hosterNeedsDebrid, hosterUnlockers } from "../sources/hosters/index.js";
+import {
+  filejokerChallenged,
+  hosterHasLogin,
+  hosterLabel,
+  hosterNeedsDebrid,
+  hosterUnlockers,
+} from "../sources/hosters/index.js";
 
 /**
  * Stremio's autoplay picks the next episode's stream with the same `bingeGroup`. Keying it on the
@@ -406,20 +414,17 @@ export async function handleStream(
     }
   }
 
-  if (fixed && !candidates.some((candidate) => candidate.key === fixed.key)) {
-    // Provider results (torrents, magnets, NZBs) rank first; a fixed torrent/NZB leads too, while
-    // a premium file-host link comes after them so it never crowds out a provider stream.
-    if (fixed.protocol === "torrent" || fixed.protocol === "nzb") candidates.unshift(fixed);
-    else candidates.push(fixed);
-  }
-
+  // NZB catalog IDs intentionally omit the private download URL. Older IDs unpack
+  // as hashless torrents. Only the authenticated search above can supply a playable NZB.
+  const includeFixed =
+    fixed && candidateLooksPlayable(fixed) && !candidates.some((candidate) => candidate.key === fixed.key);
   const playback = resolvePlayback(config);
   const providers = createDebridProviders(config);
-  const usenet = providers.some((provider) => provider.supportsUsenet);
+
   // A fixed catalog row is not part of runSearch's cache check or warm queue. Check it against the
   // attached providers and queue it so a torrent found this way resolves through an account that
   // can actually serve it.
-  if (fixed && candidates.includes(fixed) && fixed.protocol === "torrent" && fixed.infoHash && providers.length) {
+  if (includeFixed && fixed?.protocol === "torrent" && fixed.infoHash && providers.length) {
     const resolveCtx = {
       http: deps.http,
       logger: deps.logger,
@@ -436,8 +441,34 @@ export async function handleStream(
     );
     scheduleWarmCache(config, [fixed], resolveCtx);
   }
+  // A cache check can reveal that the installed key is stale. Keep working alternatives
+  // and never turn a failed debrid account into an implicit peer-to-peer download.
+  const rejected = torboxRejected(config.debrid.torbox);
+  const hasDebrid = providers.length > 0;
+  if (rejected) {
+    config = { ...config, debrid: { ...config.debrid } };
+    delete config.debrid.torbox;
+    for (const candidate of includeFixed && fixed ? [...candidates, fixed] : candidates) {
+      if (candidate.cachedBy) candidate.cachedBy = candidate.cachedBy.filter((id) => id !== "torbox");
+    }
+  }
+  const available = rejected ? createDebridProviders(config) : providers;
+  const usenet = available.some((provider) => provider.supportsUsenet);
+  const cachedOnly = resolveFilters(config).requireCached;
+  if (includeFixed && fixed) {
+    // Rank a fixed release behind cached matches, ahead of other uncached results.
+    // Premium file links stay last so they cannot crowd out playable alternatives.
+    if (fixed.protocol === "web") candidates.push(fixed);
+    else if (fixed.cachedBy?.some((id) => config.debrid[id])) candidates.unshift(fixed);
+    else {
+      const firstUncached = candidates.findIndex((c) => !c.cachedBy?.length);
+      candidates.splice(firstUncached < 0 ? candidates.length : firstUncached, 0, fixed);
+    }
+  }
   const streams: AddonStream[] = [];
   for (const candidate of candidates) {
+    if (candidate.protocol !== "web" && cachedOnly && !candidate.cachedBy?.length) continue;
+    if (candidate.protocol === "torrent" && hasDebrid && !available.length) continue;
     if (candidate.protocol === "nzb" && !usenet) continue;
     if (candidate.protocol === "web") {
       // Other locked hosters are dead ends too; keep alternatives to streams the visitor can play
@@ -448,7 +479,12 @@ export async function handleStream(
         const hasDebrids = configuredDebrids(config).length > 0;
         streams.push({
           name: "Quantum · Host page",
-          title: hasDebrids ? `${label} · not unlocked by your debrids` : `${label} · needs debrid or login`,
+          title:
+            candidate.hoster === "filejoker" && filejokerChallenged(config)
+              ? "FileJoker · complete CAPTCHA on the host and update your session in Configure"
+              : hasDebrids
+                ? `${label} · not unlocked by your debrids`
+                : `${label} · needs debrid or login`,
           externalUrl: candidate.webUrl,
           behaviorHints: { bingeGroup: "quantum-host-page" },
         });
@@ -469,6 +505,14 @@ export async function handleStream(
     }
     streams.push(streamEntry(config, query, candidate, deps, "s"));
     if (playback.downloads) streams.push(streamEntry(config, query, candidate, deps, "d"));
+  }
+
+  if (rejected) {
+    streams.push({
+      name: "Quantum · Check TorBox",
+      title: "TorBox rejected this key. Update it in Configure and refresh your Stremio installation.",
+      externalUrl: `${deps.baseUrl}/configure`,
+    });
   }
 
   if (adultScene?.trailer) {

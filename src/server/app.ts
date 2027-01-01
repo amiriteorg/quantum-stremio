@@ -22,10 +22,11 @@ import { handleCatalog, type CatalogExtra } from "../addon/catalog.js";
 import { handleMeta } from "../addon/meta.js";
 import { handleStream, type PlayToken } from "../addon/stream.js";
 import { handleSubtitles } from "../addon/subtitles.js";
+import { PlaybackAccessError } from "../core/playback-access.js";
 import { resolveCandidate } from "../pipeline/resolve.js";
 import { prefetchNextEpisode } from "../pipeline/prefetch.js";
 import { sourceHealth } from "../pipeline/source-stats.js";
-import { open, seal } from "../core/tokens.js";
+import { open, seal, shortHash } from "../core/tokens.js";
 import {
   fetchProxiedImage,
   imageProxyUrl,
@@ -861,6 +862,9 @@ export function buildServer(opts: ServerOptions = {}): FastifyInstance {
   app.get("/:cfg/subtitles/:type/:id.json", subtitlesHandler);
   app.get("/subtitles/:type/:id.json", subtitlesHandler);
 
+  // Stremio can overlap a HEAD probe and the first GET. Share only the pending
+  // resolution, never a settled result or an IP-bound link between viewers.
+  const pendingPlays = new Map<string, ReturnType<typeof resolveCandidate>>();
   const playHandler = (mode: "s" | "d") => async (req: FastifyRequest, reply: FastifyReply) => {
     const token = (req.params as { token?: string }).token;
     if (!token) return reply.code(400).send("Missing token");
@@ -874,24 +878,29 @@ export function buildServer(opts: ServerOptions = {}): FastifyInstance {
     // Tokens minted while server keys were shared must not keep using them.
     const config = shareKeys ? payload.c : removeServerCredentials(payload.c, envConfig);
     const base = requestBaseUrl(config, req);
-    if (mode === "s" && opts.prefetch !== false) {
-      // Fire and forget: get the next episode ready while this one plays.
-      void prefetchNextEpisode(config, payload.q, {
-        http,
-        logger: logger.child({ route: "prefetch" }),
-        baseUrl: base,
-        clientIp: req.ip,
-      }).catch((error) => logger.debug({ err: String(error) }, "next episode prefetch failed"));
-    }
+    const forceProxy = mode === "d" || payload.k.protocol === "web" || resolvePlayback(config).proxy === "always";
+    const playKey = shortHash(JSON.stringify([token, mode, base, req.ip]), 32);
     try {
-      const resolved = await resolveCandidate(config, payload.k, payload.q, {
-        http,
-        logger: logger.child({ route: "play", id: payload.k.title.slice(0, 60) }),
-        baseUrl: base,
-        clientIp: req.ip,
-      });
-      const proxyMode = resolvePlayback(config).proxy;
-      const forceProxy = mode === "d" || payload.k.protocol === "web" || proxyMode === "always";
+      let pending = pendingPlays.get(playKey);
+      if (!pending) {
+        if (mode === "s" && opts.prefetch !== false) {
+          void prefetchNextEpisode(config, payload.q, {
+            http,
+            logger: logger.child({ route: "prefetch" }),
+            baseUrl: base,
+            clientIp: req.ip,
+          }).catch(() => logger.debug({}, "next episode prefetch failed"));
+        }
+        pending = resolveCandidate(config, payload.k, payload.q, {
+          http,
+          logger: logger.child({ route: "play" }),
+          baseUrl: base,
+          // Proxied bytes are fetched by the server, not the player.
+          ...(!forceProxy ? { clientIp: req.ip } : {}),
+        }).finally(() => pendingPlays.delete(playKey));
+        pendingPlays.set(playKey, pending);
+      }
+      const resolved = await pending;
       if (forceProxy) {
         const target = proxyUrl(
           base,
@@ -906,14 +915,16 @@ export function buildServer(opts: ServerOptions = {}): FastifyInstance {
       }
       return reply.redirect(resolved.url);
     } catch (error) {
-      logger.warn(
-        { err: error instanceof Error ? error.message : String(error), id: payload.k.title.slice(0, 80) },
-        "play failed",
-      );
-      reply.code(502).header("content-type", "text/plain; charset=utf-8");
-      return reply.send(
-        `Quantum could not resolve this stream.\n\n${error instanceof Error ? error.message : String(error)}`,
-      );
+      reply.header("cache-control", "no-store").header("content-type", "text/plain; charset=utf-8");
+      if (error instanceof PlaybackAccessError) {
+        logger.warn({ service: error.service }, "playback account needs attention");
+        return reply.code(403).send(error.message);
+      }
+      // Provider replies may contain signed URLs or other private details.
+      logger.warn({ protocol: payload.k.protocol }, "play failed");
+      return reply
+        .code(502)
+        .send("Quantum could not resolve this stream. Try another source or check your accounts in Configure.");
     }
   };
 

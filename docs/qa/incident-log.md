@@ -3,6 +3,27 @@
 Append entries at the top. Every entry records the observable symptom, measurement, cause, fix
 and current status.
 
+## 2027-01-01 — playback failures after selecting a result (#31)
+
+- At 02:40 UTC, revision 8599cee reported 13 server errors in 92 play requests and
+  none in 312 stream listings. Resolution logs showed TorBox HTTP 401 responses,
+  FileJoker login CAPTCHA, an upstream 404 and unavailable backup providers.
+  Request counters and log lines count different events. No customer titles or URLs
+  were collected in this note.
+- Reproduction with fixtures also found TorBox video ID 0 rejected on three paths,
+  an NZB card opening a hashless torrent before its real NZB, duplicate provider
+  requests from overlapping player probes, and proxied requests using the player's IP.
+  The fixtures establish those bugs independently of the production account failures.
+- Accept zero IDs, reuse the authenticated NZB search, respect the cache filter, and
+  share pending resolutions only across identical play tokens, modes, origins and IPs.
+  A two-minute pause after confirmed credential failure is scoped to the credential.
+  A rejected key never enables peer-to-peer playback. Affected links return 403 with
+  remediation, while unresolved upstream errors still return 502. Player errors omit
+  remote details. The operator must replace a rejected key in the installed addon.
+- Regression command on the fix, using the original baseline
+  `./.agents/bin/eng redgreen --base 8599cee --test "npm ci && npx tsx --test tests/debrid-failures.test.ts tests/server.test.ts"`.
+  Live account playback and other upstream availability depend on current provider access.
+
 ## 2026-12-18 — apibay year-token queries stalled cold stream searches (fixed v1.13.10, issue #25)
 
 - **Observed:** first deep smoke after the v1.13.9 deploy failed 2/12: `no public source fails

@@ -7,6 +7,15 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- TorBox now plays file ID zero for torrents, NZBs and web downloads. Concurrent
+  player probes share one resolution. Direct and proxied playback use separate links.
+- NZB catalog entries no longer offer an empty torrent. Cached alternatives lead
+  uncached catalog releases and the cached-only setting also applies to the selected release.
+- Rejected TorBox keys and FileJoker CAPTCHA challenges show account guidance. Quantum
+  pauses affected credentials for two minutes and keeps other sources available.
+
 ### Changed
 
 - File search prepares safe and opt-in views while loading the index. The first three safe
