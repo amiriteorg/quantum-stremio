@@ -82,7 +82,12 @@ export function imageProxyUrl(baseUrl: string, raw: string | undefined): string 
  * published the link (`image`), or the file host's own preview, looked up on demand. Preview
  * pictures pass straight through and are never cached or stored on the server.
  */
-export function previewProxyUrl(baseUrl: string, link: string, image?: string, fallback?: "adult"): string {
+export function previewProxyUrl(
+  baseUrl: string,
+  link: string,
+  image?: string,
+  fallback?: "adult" | "adult-inline",
+): string {
   return `${baseUrl}/files/preview/${seal({
     k: "pv",
     u: link,
@@ -92,14 +97,16 @@ export function previewProxyUrl(baseUrl: string, link: string, image?: string, f
 }
 
 /** Decode a `/files/preview/:token` path. */
-export function previewFromToken(token: string): { link: string; image?: string; fallback?: "adult" } | undefined {
+export function previewFromToken(
+  token: string,
+): { link: string; image?: string; fallback?: "adult" | "adult-inline" } | undefined {
   try {
     const payload = open<{ k?: string; u?: string; i?: string; f?: string }>(token);
     if (payload.k !== "pv" || typeof payload.u !== "string" || !/^https?:\/\//i.test(payload.u)) return undefined;
     return {
       link: payload.u,
       ...(isValidImageUrl(payload.i) ? { image: payload.i } : {}),
-      ...(payload.f === "adult" ? { fallback: "adult" as const } : {}),
+      ...(payload.f === "adult" || payload.f === "adult-inline" ? { fallback: payload.f } : {}),
     };
   } catch {
     return undefined;

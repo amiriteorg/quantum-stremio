@@ -875,6 +875,18 @@ test("file results show previews: post pictures pass through uncached, adult one
     assert.match(adult.body, /class="thumb blurred" type="button" data-preview/, "adult previews start blurred");
     assert.match(adult.body, /data-unblur/, "with a device-wide unblur toggle");
     assert.ok(adult.body.includes("Bunkr"), "Bunkr shows in 18+ mode");
+    const { previewFromToken } = await import("../src/core/images.js");
+    const missing = [...adult.body.matchAll(/\/files\/preview\/([^"]+)"/g)]
+      .map((m) => m[1]!)
+      .find((t) => previewFromToken(t)?.image === "https://picimg.net/scene.jpg");
+    assert.ok(missing);
+    const fallback = await app.inject({ url: "/files/preview/" + missing });
+    assert.equal(fallback.statusCode, 200);
+    assert.equal(fallback.headers["x-quantum-preview"], "fallback");
+    assert.deepEqual(fallback.rawPayload, (await app.inject({ url: "/assets/adult-cover.png" })).rawPayload);
+    const { previewProxyUrl } = await import("../src/core/images.js");
+    const plain = previewProxyUrl("https://qntm.sh", "https://filejoker.net/abc", "https://picimg.net/scene.jpg");
+    assert.equal((await app.inject({ url: new URL(plain).pathname })).statusCode, 404);
 
     assert.equal(rateGroupFor("GET", "/files/preview/abc"), "image");
     assert.equal(rateGroupFor("GET", "/files/poster"), "image");

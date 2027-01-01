@@ -1058,7 +1058,12 @@ export function buildServer(opts: ServerOptions = {}): FastifyInstance {
    * thumbnail where the host offers one. Adult previews are blurred until tapped.
    */
   const previewFor = (base: string, link: string, image: string | undefined, safe: boolean) =>
-    image || hasHostPreview(link) ? { thumb: previewProxyUrl(base, link, image), ...(safe ? {} : { blur: true }) } : {};
+    image || hasHostPreview(link)
+      ? {
+          thumb: previewProxyUrl(base, link, image, safe ? undefined : "adult-inline"),
+          ...(safe ? {} : { blur: true }),
+        }
+      : {};
 
   /** Language flags and codes for a release tagged with languages. */
   const langFields = (parsed: { languages?: string[]; multi?: boolean }) => {
@@ -1376,7 +1381,11 @@ ${items
     reply.header("x-robots-tag", "noindex");
     const preview = previewFromToken((req.params as { token?: string }).token ?? "");
     if (!preview) return reply.code(400).send("Invalid preview");
-    const ctx = { http, logger: logger.child({ route: "preview" }) };
+    const ctx = {
+      http,
+      logger: logger.child({ route: "preview" }),
+      ...(preview.fallback === "adult-inline" ? { signal: AbortSignal.timeout(3500) } : {}),
+    };
     const source = preview.image ?? (await hostPreview(preview.link, ctx));
     // Prefer the host's thumbnail size when it has a predictable one; fall back to the original.
     const smaller = source ? thumbnailVariant(source) : undefined;
@@ -1385,6 +1394,15 @@ ${items
       (source ? await fetchProxiedImage(source, { ...ctx, store: false, maxBytes: PREVIEW_MAX_BYTES }) : undefined);
     if (!image) {
       // Adult rows fall back to the neutral 18+ cover instead of a broken poster tile.
+      if (preview.fallback === "adult-inline") {
+        const cover = ASSETS.get("adult-cover.png");
+        if (cover)
+          return reply
+            .header("content-type", cover.type)
+            .header("cache-control", "private, max-age=60")
+            .header("x-quantum-preview", "fallback")
+            .send(cover.body);
+      }
       if (preview.fallback === "adult") {
         return reply
           .code(302)
@@ -1551,7 +1569,14 @@ ${items
           ...pairing,
           playable: pairing.locked !== true,
           ...(candidate.webUrl && candidate.poster
-            ? { poster: previewProxyUrl(base, candidate.webUrl, candidate.poster) }
+            ? {
+                poster: previewProxyUrl(
+                  base,
+                  candidate.webUrl,
+                  candidate.poster,
+                  isSafeCandidate(candidate) ? undefined : "adult-inline",
+                ),
+              }
             : {}),
           ...(parseReleaseName(candidate.title).quality ? { quality: parseReleaseName(candidate.title).quality } : {}),
           ...(candidate.size ? { size: candidate.size } : {}),
@@ -1613,7 +1638,16 @@ ${items
             adult: !isSafeIndexEntry(entry),
             ...pairing,
             playable: pairing.locked !== true,
-            ...(entry.image ? { poster: previewProxyUrl(base, entry.url, entry.image) } : {}),
+            ...(entry.image
+              ? {
+                  poster: previewProxyUrl(
+                    base,
+                    entry.url,
+                    entry.image,
+                    isSafeIndexEntry(entry) ? undefined : "adult-inline",
+                  ),
+                }
+              : {}),
             ...(parseReleaseName(title).quality ? { quality: parseReleaseName(title).quality } : {}),
             addedAt: entry.addedAt,
           };

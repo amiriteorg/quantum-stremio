@@ -9,6 +9,9 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- When a preview host stalls, opt-in file cards show the neutral 18+ cover after a
+  short wait. The original picture can be retried after one minute.
+
 - TorBox now plays file ID zero for torrents, NZBs and web downloads. Concurrent
   player probes share one resolution. Direct and proxied playback use separate links.
 - NZB catalog entries no longer offer an empty torrent. Cached alternatives lead
