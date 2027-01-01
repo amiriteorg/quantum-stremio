@@ -1,6 +1,6 @@
 import { createCache, cacheKey } from "../core/cache.js";
 import { shortHash } from "../core/tokens.js";
-import { PlaybackAccessError } from "../core/playback-access.js";
+import { PlaybackAccessError, UsenetPlaybackError } from "../core/playback-access.js";
 import { HttpError } from "../core/http.js";
 import { pace } from "../core/pacer.js";
 import { extractHashFromMagnet, isVideoFile, pickVideoFile, sleep } from "../core/util.js";
@@ -77,6 +77,8 @@ async function request<T>(
   try {
     envelope = await send();
   } catch (error) {
+    // A create counts against the hourly allowance. Do not replay a rejected POST.
+    if (path.startsWith("/usenet/") && error instanceof HttpError && error.status === 429) throw error;
     // TorBox answers 429/503 with `Retry-After`; one short retry keeps a search from failing.
     const retry = error instanceof HttpError ? error.retryAfterMs() : undefined;
     const retriable = error instanceof HttpError && (error.status === 429 || error.status === 503);
@@ -132,7 +134,12 @@ function isReady(item: TorboxItem): boolean {
   const state = (item.download_state ?? "").toLowerCase();
   // TorBox documents that `download_state: completed` is not a reliable completion flag;
   // rely on the explicit presence/finished booleans, or the cached state.
-  return item.download_finished === true || item.download_present === true || state === "cached";
+  if (/processing|extracting|unpacking|repairing|verifying|failed|error|missing/.test(state)) return false;
+  return (
+    item.download_present === true ||
+    state === "cached" ||
+    (item.download_finished === true && item.download_present !== false)
+  );
 }
 
 function toCachedFile(file: TorboxFile): CachedFile {
@@ -295,6 +302,51 @@ async function resolveTorrent(
   return resolved;
 }
 
+// A warm job and multiple player probes can all refer to the same NZB. Share the
+// account's download ID, never a signed URL between clients. Do not retain source credentials.
+const usenetJobs = createCache<string>({ max: 2000, ttlMs: 6 * 60 * 60_000 });
+const usenetPolls = createCache<TorboxItem | undefined>({ max: 1000, ttlMs: 200 });
+const usenetPauses = createCache<{ status: 403 | 422 | 429; until: number }>({ max: 2000, ttlMs: 60_000 });
+
+function jobKey(key: string, candidate: Candidate): string {
+  return shortHash(JSON.stringify([key, candidate.nzbUrl, candidate.nzbHeaders]), 32);
+}
+
+export function torboxUsenetPause(key: string | undefined, candidate: Candidate): UsenetPlaybackError | undefined {
+  if (!key || candidate.protocol !== "nzb") return;
+  const job = jobKey(key, candidate);
+  if (usenetJobs.get(job)) return;
+  const pause = usenetPauses.get(shortHash(key, 32)) ?? usenetPauses.get(job);
+  if (!pause || pause.until <= Date.now()) return;
+  return new UsenetPlaybackError(pause.status, Math.ceil((pause.until - Date.now()) / 1000));
+}
+
+function pauseUsenet(key: string, candidate: Candidate, error: HttpError): UsenetPlaybackError {
+  let code: unknown;
+  try {
+    code = JSON.parse(error.body).error;
+  } catch {
+    /* No provider text is sent to the client. */
+  }
+  const status = error.status === 429 ? 429 : 403;
+  // A specific NZB may be forbidden even when the account can open others.
+  const accountWide = status === 429 || code === "PLAN_RESTRICTED_FEATURE";
+  const ms = Math.min(24 * 60 * 60_000, Math.max(1000, error.retryAfterMs() ?? (status === 403 ? 300_000 : 60_000)));
+  usenetPauses.set(accountWide ? shortHash(key, 32) : jobKey(key, candidate), { status, until: Date.now() + ms }, ms);
+  return new UsenetPlaybackError(status, Math.ceil(ms / 1000));
+}
+
+async function usenetJob(ctx: DebridContext, candidate: Candidate): Promise<string> {
+  const job = jobKey(ctx.key, candidate);
+  return usenetJobs.getOrSet(job, 6 * 60 * 60_000, async () => {
+    const pause = torboxUsenetPause(ctx.key, candidate);
+    if (pause) throw pause;
+    const id = await createUsenet(ctx, candidate);
+    if (!id) throw new Error("TorBox did not return a usenet id");
+    return id;
+  });
+}
+
 async function createUsenet(ctx: DebridContext, candidate: Candidate): Promise<string | undefined> {
   if (!candidate.nzbUrl) throw new Error("TorBox usenet candidate has no NZB URL");
   const form = new FormData();
@@ -316,29 +368,44 @@ async function createUsenet(ctx: DebridContext, candidate: Candidate): Promise<s
     ctx,
     "/usenet/createusenetdownload",
     { method: "POST", body: form, timeoutMs: 40_000 },
-  );
+  ).catch((error) => {
+    if (error instanceof HttpError && (error.status === 403 || error.status === 429))
+      throw pauseUsenet(ctx.key, candidate, error);
+    throw error;
+  });
   const id = data?.usenetdownload_id ?? data?.usenet_id ?? data?.id;
   return id !== undefined ? String(id) : undefined;
 }
 
-async function waitUsenet(ctx: DebridContext, id: string, deadline: number): Promise<TorboxItem> {
-  let last = "";
+function unavailableUsenet(job: string): UsenetPlaybackError {
+  const ms = 10 * 60_000;
+  usenetJobs.delete(job);
+  usenetPauses.set(job, { status: 422, until: Date.now() + ms }, ms);
+  return new UsenetPlaybackError(422, ms / 1000);
+}
+
+async function waitUsenet(ctx: DebridContext, id: string, deadline: number, job: string): Promise<TorboxItem> {
+  let interval = 1000;
   while (Date.now() < deadline) {
     if (ctx.signal?.aborted) throw new Error("TorBox usenet resolve aborted");
-    const data = await request<TorboxItem | TorboxItem[]>(
-      ctx,
-      `/usenet/mylist?id=${encodeURIComponent(id)}&bypass_cache=true`,
-      { timeoutMs: 16_000 },
-    );
-    const item = Array.isArray(data) ? data[0] : data;
+    const item = await usenetPolls.getOrSet(cacheKey([job, id]), 200, async () => {
+      const data = await request<TorboxItem | TorboxItem[]>(
+        ctx,
+        `/usenet/mylist?id=${encodeURIComponent(id)}&bypass_cache=true&files=true`,
+        { timeoutMs: Math.max(100, Math.min(16_000, deadline - Date.now())) },
+      );
+      return (Array.isArray(data) ? data : [data]).find((row) => String(row?.id) === id);
+    });
     if (item) {
-      last = item.download_state ?? "";
-      if (isReady(item)) return item;
-      if (/error|failed|missing/i.test(last)) throw new Error(`TorBox usenet failed: ${last}`);
+      if (/error|failed|missing/i.test(item.download_state ?? "")) {
+        throw unavailableUsenet(job);
+      }
+      if (isReady(item) && item.files?.length) return item;
     }
-    await sleep(1_000, ctx.signal);
+    await sleep(Math.min(interval, Math.max(0, deadline - Date.now())), ctx.signal);
+    interval = Math.min(3000, interval + 500);
   }
-  throw new Error(`TorBox usenet timed out (last state: ${last || "unknown"})`);
+  throw new UsenetPlaybackError(409, 15);
 }
 
 async function resolveUsenet(
@@ -347,23 +414,21 @@ async function resolveUsenet(
   ctx: DebridContext,
   opts: DebridResolveOptions,
 ): Promise<ResolvedLink> {
-  const cacheId = cacheKey([
-    "tb-usenet",
-    ctx.key,
-    ctx.clientIp,
-    candidate.nzbUrl,
-    query.season,
-    query.episode,
-    opts.fileHint,
-  ]);
+  const job = jobKey(ctx.key, candidate);
+  const cacheId = JSON.stringify(["tb-usenet", job, ctx.clientIp, query.season, query.episode, opts.fileHint]);
   const cached = linkCache.get(cacheId);
   if (cached) return cached;
-  const deadline = Date.now() + Math.max(20_000, opts.timeoutMs);
-  const id = await createUsenet(ctx, candidate);
-  if (!id) throw new Error("TorBox did not return a usenet id");
-  const ready = await waitUsenet(ctx, id, deadline);
-  const picked = pickVideoFile(filesFrom(ready), query);
-  if (picked?.file.id == null) throw new Error("TorBox usenet download contains no video files");
+  const deadline = Date.now() + opts.timeoutMs;
+  const id = await usenetJob(ctx, candidate);
+  const ready = await waitUsenet(ctx, id, deadline, job).catch((error) => {
+    if (error instanceof HttpError && error.status === 404) usenetJobs.delete(job);
+    throw error;
+  });
+  const picked = pickVideoFile(
+    filesFrom(ready).filter((file) => file.id != null && isVideoFile(file.name) && !/\.iso$/i.test(file.name)),
+    query,
+  );
+  if (picked?.file.id == null) throw unavailableUsenet(job);
   const url = await requestDownload(ctx, "usenet", id, String(picked.file.id), true);
   const resolved: ResolvedLink = {
     url,
@@ -448,7 +513,7 @@ export const torboxProvider: DebridProvider = {
   async warm(candidate, ctx) {
     if (candidate.protocol === "nzb") {
       if (!candidate.nzbUrl) return;
-      await createUsenet(ctx, candidate);
+      await usenetJob(ctx, candidate);
       listCache.clear();
       return;
     }
@@ -510,14 +575,27 @@ export const torboxProvider: DebridProvider = {
     return out;
   },
   async resolve(candidate, query, ctx, opts): Promise<ResolvedLink> {
-    return candidate.protocol === "nzb"
-      ? resolveUsenet(candidate, query, ctx, opts)
-      : resolveTorrent(candidate, query, ctx, opts);
+    if (candidate.protocol !== "nzb") return resolveTorrent(candidate, query, ctx, opts);
+    try {
+      return await resolveUsenet(candidate, query, ctx, opts);
+    } catch (error) {
+      // Read or link limits must not block unrelated submissions. Keep the existing job.
+      if (error instanceof HttpError && (error.status === 429 || error.status === 403)) {
+        throw new UsenetPlaybackError(
+          error.status,
+          error.status === 429 ? Math.max(1, Math.ceil((error.retryAfterMs() ?? 60000) / 1000)) : undefined,
+        );
+      }
+      throw error;
+    }
   },
 };
 
 export function resetTorboxCachesForTests(): void {
   rejected.clear();
+  usenetPauses.clear();
+  usenetJobs.clear();
+  usenetPolls.clear();
   linkCache.clear();
   materialCache.clear();
   listCache.clear();

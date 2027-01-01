@@ -22,7 +22,7 @@ import { handleCatalog, type CatalogExtra } from "../addon/catalog.js";
 import { handleMeta } from "../addon/meta.js";
 import { handleStream, type PlayToken } from "../addon/stream.js";
 import { handleSubtitles } from "../addon/subtitles.js";
-import { PlaybackAccessError } from "../core/playback-access.js";
+import { PlaybackAccessError, UsenetPlaybackError } from "../core/playback-access.js";
 import { resolveCandidate } from "../pipeline/resolve.js";
 import { prefetchNextEpisode } from "../pipeline/prefetch.js";
 import { sourceHealth } from "../pipeline/source-stats.js";
@@ -916,6 +916,10 @@ export function buildServer(opts: ServerOptions = {}): FastifyInstance {
       return reply.redirect(resolved.url);
     } catch (error) {
       reply.header("cache-control", "no-store").header("content-type", "text/plain; charset=utf-8");
+      if (error instanceof UsenetPlaybackError) {
+        if (error.retryAfterSeconds) reply.header("retry-after", error.retryAfterSeconds);
+        return reply.code(error.status).send(error.message);
+      }
       if (error instanceof PlaybackAccessError) {
         logger.warn({ service: error.service }, "playback account needs attention");
         return reply.code(403).send(error.message);

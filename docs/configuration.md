@@ -169,6 +169,15 @@ NZB results need a Usenet-capable debrid provider: **TorBox** or **Offcloud**. N
 (such as nzb.life) are only queried when one of those accounts is configured; torrent-only users
 do not pay the search latency or rate-limit cost.
 
+TorBox limits Usenet submissions [per API token](https://api-docs.torbox.app/docs/rate-limits).
+Quantum submits TorBox NZBs on play unless you explicitly set `playback.autoCache` to
+`true` for background search submissions. Next-episode prefetch is a separate setting.
+Retries reuse the same NZB job for up to six hours within a server process. A processing
+response (409) means the file is still being prepared. An account restriction (403) or
+rate limit (429) pauses affected submissions while other providers can still serve the release.
+A failed extraction or a finished archive without playable video (422) pauses that job for
+ten minutes. Choose another stream in the meantime.
+
 ## Anime
 
 | Field | Type | Default | Notes |

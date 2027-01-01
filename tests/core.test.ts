@@ -1452,3 +1452,20 @@ test("the configure page exposes the auto-cache limit setting with its privacy n
   assert.equal(roundTrip.playback?.autoCache, false);
   assert.equal(roundTrip.playback?.autoCacheLimit, 0, "0 turns auto-cache off and survives the link");
 });
+
+test("movie search rejects unrelated episodes, remakes and disc images before cache ranking", () => {
+  const titles = [
+    "The Simpsons S01E05 Bart the General 1080p",
+    "The General 1998 1080p",
+    "The General 1926 NTSC.iso",
+    "The General (1926) 1080p BluRay",
+    "The General (1927)",
+  ];
+  const items = titles.map((title, i) => candidate({ title, infoHash: String(i).repeat(40), cachedBy: ["torbox"] }));
+  const ranked = rankCandidates(
+    items,
+    { type: "movie", title: "The General", imdbId: "tt0017925", year: 1926 },
+    normalizeConfig({}),
+  );
+  assert.deepEqual(ranked.map((c) => c.title).sort(), titles.slice(3).sort());
+});

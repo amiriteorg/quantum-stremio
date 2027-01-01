@@ -3,6 +3,26 @@
 Append entries at the top. Every entry records the observable symptom, measurement, cause, fix
 and current status.
 
+## 2027-01-01 — TorBox playback and Usenet submissions (#31)
+
+- At 06:58 UTC, 8945291 reported 93 server errors across 146 play requests.
+  All 93 resolution failures were NZBs. TorBox returned 43 HTTP 403 responses and
+  48 HTTP 429 responses. These counts are server-wide and cannot identify an account.
+- Two open movie samples on cached torrents returned byte ranges from the beginning,
+  middle and end. FFmpeg decoded five frames from each. The independent NZB test
+  reproduced a premature failure when TorBox reported finished while still processing,
+  with the file absent and an empty file list. This does not explain the 403/429 counts.
+  The NZB was still extracting at 302 seconds and ready at 340 seconds. Replaying the
+  existing job ID in the adapter (no duplicate submission) returned HTTP 206 for three
+  ranges of the 276,168,655-byte video and FFmpeg decoded five frames.
+- Require ready files, reuse the job per account and source, and keep signed URLs
+  scoped to a client. Pause new submissions on a quota response and preserve alternative
+  providers. An unfinished job can be retried after the player deadline.
+- The General (1926) also matched TV episodes and a 1998 remake. Movie searches with an
+  IMDb ID now reject those mismatches before ranking or background submissions.
+- Regression command on the fix, using the original baseline
+  `./.agents/bin/eng redgreen --base 8945291 --test "npm ci && npx tsx --test --test-name-pattern='TorBox waits|TorBox NZB limits|movie search rejects|Usenet throttling' tests/server.test.ts tests/core.test.ts tests/debrid-failures.test.ts"`.
+
 ## 2027-01-01 — missing card artwork and interrupted playback (#31, #32)
 
 - At 05:03 UTC on e9a7291 the first adult page used the same generic image for

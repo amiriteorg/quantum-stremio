@@ -1,3 +1,4 @@
+import { UsenetPlaybackError } from "../core/playback-access.js";
 import { createHash } from "node:crypto";
 import { cacheKey, createCache } from "../core/cache.js";
 import { configuredDebrids } from "../core/config.js";
@@ -159,7 +160,7 @@ export async function resolveWithFallback(
           {
             provider: id,
             protocol: candidate.protocol,
-            status: error instanceof HttpError ? error.status : undefined,
+            status: error instanceof HttpError || error instanceof UsenetPlaybackError ? error.status : undefined,
           },
           "debrid resolve failed",
         );

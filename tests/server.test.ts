@@ -1931,3 +1931,53 @@ test("a media HEAD probe releases the upstream body and keeps the file length", 
     await app.close();
   }
 });
+
+test("Usenet throttling returns a private retry response and keeps torrents accessible", async () => {
+  const { resetTorboxCachesForTests } = await import("../src/debrid/torbox.js");
+  const { seal } = await import("../src/core/tokens.js");
+  const { HttpError } = await import("../src/core/http.js");
+  const { parseReleaseName } = await import("../src/core/title.js");
+  resetTorboxCachesForTests();
+  const config = normalizeConfig({ debrid: { torbox: "nz-private-fixture" }, playback: { autoCache: false } });
+  const title = "Harbor 2024";
+  const candidate = {
+    title,
+    protocol: "nzb",
+    sourceId: "test",
+    sourceLabel: "test",
+    key: "nz:test",
+    nzbUrl: "https://index.example/private",
+    parsed: parseReleaseName(title),
+  };
+  const path = (k: object) => "/p/" + seal({ c: config, q: { type: "movie", title }, k, m: "s" });
+  let adds = 0;
+  const http = fakeHttp((url) => {
+    if (url.includes("createusenetdownload")) {
+      adds++;
+      throw new HttpError("private response", 429, "private provider reply", url, new Headers({ "retry-after": "77" }));
+    }
+    if (url.includes("/torrents/mylist"))
+      return {
+        data: [{ id: 1, hash: "a".repeat(40), download_present: true, files: [{ id: 0, name: "Harbor.mp4" }] }],
+      };
+    if (url.includes("/torrents/requestdl")) return { data: "https://cdn.example/Harbor.mp4" };
+    return {};
+  });
+  const app = buildServer({ http, logger, envConfig: normalizeConfig({}), prefetch: false });
+  try {
+    for (const n of [1, 2]) {
+      const res = await app.inject({ url: path({ ...candidate, nzbUrl: candidate.nzbUrl + n }) });
+      assert.equal(res.statusCode, 429);
+      assert.ok(Number(res.headers["retry-after"]) >= 75);
+      assert.doesNotMatch(res.body, /private|index.example/);
+    }
+    assert.equal(adds, 1);
+    const stream = await app.inject({
+      url: path({ ...candidate, protocol: "torrent", infoHash: "a".repeat(40), cachedBy: ["torbox"] }),
+    });
+    assert.equal(stream.statusCode, 302);
+  } finally {
+    await app.close();
+    resetTorboxCachesForTests();
+  }
+});

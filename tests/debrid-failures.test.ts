@@ -873,3 +873,172 @@ test("TorBox accepts file ID zero for torrent, NZB and web playback", async (t) 
     });
   }
 });
+
+test("TorBox waits for extracted NZB files and shares one submission across warm and play", async () => {
+  resetTorboxCachesForTests();
+  let submissions = 0,
+    polls = 0;
+  const http = jsonHttp((url) => {
+    if (url.includes("createusenetdownload")) {
+      submissions++;
+      return { data: { usenetdownload_id: 7 } };
+    }
+    if (url.includes("/mylist")) {
+      polls++;
+      return {
+        data:
+          polls === 1
+            ? { id: 7, download_state: "processing", download_finished: true, download_present: false, files: [] }
+            : { id: 7, download_state: "completed", download_present: true, files: [{ id: 0, name: "Movie.mp4" }] },
+      };
+    }
+    if (url.includes("requestdl")) return { data: "https://cdn.example/Movie.mp4" };
+    throw new Error("unexpected request");
+  });
+  const item: Candidate = { ...candidate(), protocol: "nzb", key: "nzb:7", nzbUrl: "https://index.example/7.nzb" };
+  const account = ctx(http, "process-test");
+  const play = () => torboxProvider.resolve(item, { type: "movie", title: "Movie" }, account, { timeoutMs: 10000 });
+  const [, r] = await Promise.all([torboxProvider.warm!(item, account), play()]);
+  assert.equal(r.url, "https://cdn.example/Movie.mp4");
+  assert.equal(submissions, 1);
+  assert.equal(polls, 2);
+  assert.equal((await play()).url, r.url);
+  assert.equal(submissions, 1);
+});
+
+test("TorBox NZB limits stop new submissions for only that account and leave alternate providers available", async () => {
+  const { normalizeConfig } = await import("../src/core/config.js");
+  const { runSearch } = await import("../src/pipeline/search.js");
+  const { scheduleWarmCache } = await import("../src/debrid/warm.js");
+  for (const status of [429, 403]) {
+    resetTorboxCachesForTests();
+    const key = "nz-limit-" + status;
+    let submissions = 0;
+    const http = jsonHttp((url, opts) => {
+      if (url.includes("createusenetdownload")) {
+        submissions++;
+        if (opts?.headers?.authorization === "Bearer " + key)
+          throw new HttpError(
+            "private message",
+            status,
+            JSON.stringify({ error: status === 403 ? "PLAN_RESTRICTED_FEATURE" : "RATE_LIMIT_EXCEEDED" }),
+            url,
+            new Headers({ "retry-after": "77" }),
+          );
+        return { data: { usenetdownload_id: 5 } };
+      }
+      return {};
+    });
+    const title = "Harbor.2024.1080p.mkv";
+    http.text = async (url) => ({
+      status: 200,
+      url,
+      headers: new Headers(),
+      body: url.includes("index.example")
+        ? `<rss><channel><item><title>${title}</title><guid>new</guid><link>https://index.example/new.nzb</link><size>900000000</size></item></channel></rss>`
+        : "",
+    });
+    const item: Candidate = { ...candidate(), protocol: "nzb", key: "nzb:1", nzbUrl: "https://index.example/1.nzb" };
+    const account = ctx(http, key);
+    const query = { type: "movie" as const, title: "Harbor" };
+    for (const n of [1, 2])
+      await assert.rejects(
+        torboxProvider.resolve({ ...item, nzbUrl: "https://index.example/" + n + ".nzb" }, query, account, {
+          timeoutMs: 10000,
+        }),
+        (e) => e instanceof Error && !e.message.includes("private") && "status" in e && e.status === status,
+      );
+    assert.equal(submissions, 1);
+    const config = normalizeConfig({
+      debrid: { torbox: key },
+      newznab: [{ url: "https://index.example/api", key: "index-test" }],
+      playback: { autoCache: false },
+      files: { enabled: false },
+    });
+    const find = async (c: typeof config) =>
+      (await runSearch(c, query, account, { releasesOnly: true })).filter((x) => x.protocol === "nzb").length;
+    assert.equal(await find(config), 0);
+    assert.equal(
+      await find({ ...config, debrid: { ...config.debrid, offcloud: "other" }, debridOrder: ["torbox", "offcloud"] }),
+      1,
+    );
+    assert.equal(scheduleWarmCache({ ...config, playback: { autoCache: true } }, [item], account), 0);
+    await torboxProvider.warm!(item, ctx(http, key + "-second"));
+    assert.equal(submissions, 2);
+  }
+});
+
+test("a slow TorBox NZB resumes without another POST or leaking a signed link to another client", async () => {
+  resetTorboxCachesForTests();
+  let ready = false,
+    adds = 0,
+    links = 0;
+  const http = jsonHttp((url) => {
+    if (url.includes("createusenetdownload")) {
+      adds++;
+      return { data: { usenetdownload_id: 9 } };
+    }
+    if (url.includes("/mylist"))
+      return {
+        data: ready
+          ? { id: 9, download_present: true, files: [{ id: 0, name: "Movie.mkv" }] }
+          : { id: 9, download_finished: true, download_present: false, download_state: "processing", files: [] },
+      };
+    if (url.includes("/requestdl")) {
+      links++;
+      return { data: "https://cdn.example/" + links };
+    }
+    throw Error("unexpected request");
+  });
+  const item: Candidate = { ...candidate(), protocol: "nzb", key: "nzb:9", nzbUrl: "https://index.example/9.nzb" };
+  const play = (ip: string, ms: number) =>
+    torboxProvider.resolve(
+      item,
+      { type: "movie", title: "Movie" },
+      { ...ctx(http, "slow-job"), clientIp: ip },
+      { timeoutMs: ms },
+    );
+  await assert.rejects(play("192.0.2.1", 300), { status: 409, retryAfterSeconds: 15 });
+  ready = true;
+  const first = await play("192.0.2.1", 5000);
+  const second = await play("192.0.2.2", 5000);
+  assert.equal(adds, 1);
+  assert.notEqual(first.url, second.url);
+  assert.equal(links, 2);
+});
+
+test("TorBox skips unrelated jobs and stops resubmitting a finished archive without video", async () => {
+  resetTorboxCachesForTests();
+  let adds = 0,
+    polls = 0;
+  const http = jsonHttp((url) => {
+    if (url.includes("createusenetdownload")) {
+      adds++;
+      return { data: { usenetdownload_id: 12 } };
+    }
+    if (url.includes("/mylist")) {
+      polls++;
+      return {
+        data: [
+          { id: 11, download_present: true, files: [{ id: 1, name: "Other.mp4" }] },
+          {
+            id: 12,
+            download_present: true,
+            files: [
+              { id: 1, name: "Film.rar" },
+              { id: 2, name: "poster.jpg" },
+            ],
+          },
+        ],
+      };
+    }
+    throw Error("unexpected request");
+  });
+  const item: Candidate = { ...candidate(), protocol: "nzb", key: "nzb:12", nzbUrl: "https://index.example/12.nzb" };
+  const play = () =>
+    torboxProvider.resolve(item, { type: "movie", title: "Film" }, ctx(http, "archive-job"), { timeoutMs: 4000 });
+  await Promise.all([assert.rejects(play(), { status: 422 }), assert.rejects(play(), { status: 422 })]);
+  await assert.rejects(play(), { status: 422 });
+  assert.equal(adds, 1);
+  assert.equal(polls, 1);
+});

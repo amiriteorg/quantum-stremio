@@ -1,3 +1,4 @@
+import { torboxUsenetPause } from "../debrid/torbox.js";
 import { createCache, type TtlCache } from "../core/cache.js";
 import { resolveFilters, UNBOUNDED_SOURCE_LIMIT } from "../core/config.js";
 import { rankCandidates } from "../core/scoring.js";
@@ -213,7 +214,13 @@ export async function runSearch(
       filters.cacheCheckTimeoutMs,
     );
   }
-  const ranked = rankCandidates(candidates, query, config);
+  const eligible = config.debrid.offcloud
+    ? candidates
+    : candidates.filter(
+        (candidate) =>
+          candidate.protocol !== "nzb" || (config.debrid.torbox && !torboxUsenetPause(config.debrid.torbox, candidate)),
+      );
+  const ranked = rankCandidates(eligible, query, config);
   // Hand the best uncached releases to the user's own debrid account in the background; a later
   // search for the same title then finds them cached.
   if (ranked.length && query.title) scheduleWarmCache(config, ranked, ctx);

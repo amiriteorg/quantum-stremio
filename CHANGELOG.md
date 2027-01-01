@@ -9,6 +9,12 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- TorBox waits for extracted NZB files, shares a submission across background work
+  and playback, and respects Usenet access restrictions and retry times. Background
+  NZB submissions on search now require explicit auto-cache opt-in for TorBox.
+- IMDb movie searches exclude mismatched episodes and remakes. Disc images no
+  longer appear as playable releases.
+
 - Tube cards use listing thumbnails. The main adult and recent catalogues use the same
   post and host images as the Files row. Mainstream torrent results can use Cinemeta art.
 - Stremio skips Bunkr albums, stills and Mega folders when selecting videos.

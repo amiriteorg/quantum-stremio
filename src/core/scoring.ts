@@ -100,6 +100,15 @@ export function scoreCandidate(candidate: Candidate, query: SearchQuery): ScoreR
   let score = coverage;
   if (exactPhrase) score += 0.08;
 
+  // Cinemeta movie requests identify a particular film. Short title matches can
+  // otherwise put a cached episode or a remake ahead of the actual movie.
+  if (query.type === "movie" && query.imdbId && !query.adult && !query.anime) {
+    if (candidate.parsed.episode !== undefined || candidate.parsed.season !== undefined)
+      return { score, coverage, rejected: true, reason: "episode for movie" };
+    if (query.year && candidate.parsed.year && Math.abs(query.year - candidate.parsed.year) > 1)
+      return { score, coverage, rejected: true, reason: "year mismatch" };
+  }
+
   // Year checks. A release with a different year is usually a remake or a
   // sequel, so reject it unless it is clearly the same title and we have no
   // better signal.
@@ -302,6 +311,7 @@ export function rankCandidates(
 }
 
 export function candidateLooksPlayable(candidate: Candidate): boolean {
+  if (/\.(?:iso|img|nrg)\s*$/i.test(candidate.title)) return false;
   if (candidate.protocol === "torrent") return Boolean(candidate.infoHash || candidate.magnet);
   if (candidate.protocol === "nzb") return Boolean(candidate.nzbUrl);
   return !!candidate.webUrl && !nonVideoLink(candidate.hoster, candidate.webUrl, candidate.title);

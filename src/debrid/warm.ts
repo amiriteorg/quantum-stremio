@@ -1,3 +1,4 @@
+import { torboxUsenetPause } from "./torbox.js";
 import { createCache } from "../core/cache.js";
 import { resolveFilters, resolvePlayback } from "../core/config.js";
 import type { HttpClient } from "../core/http.js";
@@ -87,6 +88,10 @@ export function scheduleWarmCache(
     for (const provider of providers) {
       if (!provider.warm || !supportsCandidate(provider, candidate)) continue;
       if (candidate.cachedBy?.includes(provider.id)) continue;
+      if (provider.id === "torbox" && candidate.protocol === "nzb") {
+        // Reserve limited NZB submissions for explicit plays by default.
+        if (config.playback?.autoCache !== true || torboxUsenetPause(config.debrid.torbox, candidate)) continue;
+      }
       const key = warmKey(provider, config, candidate);
       if (seen.has(key) || recent.get(key)) continue;
       seen.add(key);
