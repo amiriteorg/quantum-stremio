@@ -3924,3 +3924,37 @@ test("a descriptive filename cannot erase a blocked or adult collection heading"
   assert.equal(page("XXX collection")[0]?.title, "XXX collection");
   assert.deepEqual(page("XXX hidden camera collection"), []);
 });
+
+test("prepared index search preserves word boundaries, stop words, prefixes and typo fallback", async () => {
+  const { indexSnapshot, saveFileIndex, resetIndexSnapshot } = await import("../src/sources/files/index-store.js");
+  const { safeIndexEntries, adultOnlyIndexEntries } = await import("../src/sources/files/safety.js");
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = await mkdtemp(join(tmpdir(), "quantum-prepare-"));
+  const path = join(dir, "index.json");
+  const entries = ["Movie.Harbor.2024.1080p.mkv", "Harbor.2024.1080p.mkv", "Harbor.2024.1080p.mkv"].map((title, i) => ({
+    url: `https://filejoker.net/abcdef1234${i}/${title}`,
+    title,
+    hoster: "filejoker" as const,
+    addedAt: i,
+    source: i === 2 ? "Adult" : "Movies",
+  }));
+  try {
+    await saveFileIndex({ entries, updatedAt: 1 }, path);
+    const all = (await indexSnapshot(path)).entries;
+    const safe = safeIndexEntries(all);
+    assert.equal(safe.length, 2);
+    assert.equal(adultOnlyIndexEntries(all).length, 1);
+    for (const q of ["arbo", "mov"]) assert.deepEqual(searchFileIndex(safe, q), []);
+    for (const q of ["harb", "hárbor", "harrbor", "1080"]) {
+      assert.deepEqual(
+        searchFileIndex(safe, q).map((e) => e.addedAt),
+        [1, 0],
+      );
+    }
+  } finally {
+    resetIndexSnapshot();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

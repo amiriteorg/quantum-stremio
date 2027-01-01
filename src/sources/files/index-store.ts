@@ -5,13 +5,13 @@ import {
   normalizeText,
   quickQuality,
   significantTokens,
-  tokensFromNormalized,
+  isSignificantToken,
 } from "../../core/title.js";
 import { detectLanguages } from "../../core/languages.js";
 import type { HosterId } from "../hosters/index.js";
 import { hosterIdForUrl } from "../hosters/index.js";
 import { isBlockedContent } from "./blocklist.js";
-import { isSafeIndexEntry } from "./safety.js";
+import { isSafeIndexEntry, prepareIndexPartitions } from "./safety.js";
 import { storedImageUrl } from "./post-images.js";
 
 /**
@@ -232,8 +232,6 @@ export interface FileIndexSearchOptions {
 
 interface SearchDoc {
   text: string;
-  tokens: string[];
-  tokenSet: Set<string>;
   quality?: string;
   series: boolean;
   /** Generic spam/listing title that should rank below a real release name. */
@@ -249,14 +247,11 @@ function docFor(entry: FileIndexEntry): SearchDoc {
   let doc = docCache.get(entry);
   if (!doc) {
     // Hot path: avoid the full parseReleaseName() regex battery for every entry. Only the
-    // quality, episode marker and token bag are needed; languages are computed on demand.
+    // quality, episode marker and text are needed. Languages are computed on demand.
     const text = normalizeText(`${entry.title} ${fileIndexFilename(entry.url)}`);
-    const tokens = tokensFromNormalized(text);
     const quality = quickQuality(entry.title);
     doc = {
-      text,
-      tokens,
-      tokenSet: new Set(tokens),
+      text: ` ${text} `,
       ...(quality ? { quality } : {}),
       series: hasEpisodeMarker(text),
       spam: SPAM_TITLE.test(entry.title),
@@ -306,14 +301,29 @@ function withinOneEdit(a: string, b: string): boolean {
   return edits <= 1;
 }
 
-function tokenScore(token: string, doc: SearchDoc, fuzzy: boolean): number {
-  if (doc.tokenSet.has(token)) return 1;
-  // Prefixes: "s02" finds "s02e07", "2160" finds "2160p", "inters" finds "interstellar".
-  // No raw substring matches: "lena" must not match "helena" or "paul" match "paula".
-  if (token.length >= 2 && doc.tokens.some((t) => t.startsWith(token))) return 0.9;
-  if (fuzzy && token.length >= 5) {
-    // One edit only: distance 2 lets "inception" match the release group "iNTENTiON".
-    if (doc.tokens.some((t) => t.length >= 4 && withinOneEdit(token, t))) return 0.7;
+function searchTerm(token: string) {
+  return { token, prefix: ` ${token}`, exact: ` ${token} ` };
+}
+
+function tokenScore(term: ReturnType<typeof searchTerm>, doc: SearchDoc, fuzzy: boolean): number {
+  // Query tokens already exclude stop words. Spaces bound the first and last words too.
+  const { text } = doc;
+  const { token, prefix, exact } = term;
+  if (text.includes(exact)) return 1;
+  // Check longer words against the same stop list ("mov" must not match "movie").
+  for (let i = text.indexOf(prefix); i >= 0; i = text.indexOf(prefix, i + 1)) {
+    if (isSignificantToken(text.slice(i + 1, text.indexOf(" ", i + 1)))) return 0.9;
+  }
+  if (!fuzzy || token.length < 5) return 0;
+  // Inspect only plausible word lengths. A single typo should not allocate token arrays
+  // for every file and keep them alive until the next index refresh.
+  for (let start = 1; start < text.length; ) {
+    const end = text.indexOf(" ", start);
+    if (Math.abs(end - start - token.length) <= 1) {
+      const word = text.slice(start, end);
+      if (withinOneEdit(token, word) && isSignificantToken(word)) return 0.7;
+    }
+    start = end + 1;
   }
   return 0;
 }
@@ -393,6 +403,8 @@ export function searchFileIndex(
   ]);
   const cached = searchResultCache.get(entries)?.get(cacheId);
   if (cached) return cached.slice();
+  const terms = coverageTokens.map(searchTerm);
+  const auxTerms = auxTokens.map(searchTerm);
   const run = (fuzzy: boolean) => {
     const scored: Array<{ entry: FileIndexEntry; score: number }> = [];
     for (const entry of entries) {
@@ -402,11 +414,11 @@ export function searchFileIndex(
       if (opts.kind && (opts.kind === "series") !== doc.series) continue;
       if (!qualityMatches(doc, opts.quality)) continue;
       let hits = 0;
-      for (const token of coverageTokens) hits += tokenScore(token, doc, fuzzy);
+      for (const term of terms) hits += tokenScore(term, doc, fuzzy);
       const coverage = hits / coverageTokens.length;
       if (coverage < minCoverage || !languageMatches(doc, entry, opts.lang)) continue;
       let auxHits = 0;
-      for (const token of auxTokens) auxHits += tokenScore(token, doc, fuzzy);
+      for (const term of auxTerms) auxHits += tokenScore(term, doc, fuzzy);
       const aux = auxTokens.length ? (auxHits / auxTokens.length) * 0.05 : 0;
       const exact = phrase.length >= 3 && doc.text.includes(phrase) ? 0.3 : 0;
       const spam = doc.spam ? 0.18 : 0;
@@ -537,6 +549,8 @@ async function readSnapshot(current: IndexReader): Promise<FileIndexState> {
       return current.snapshot.state;
     }
     const state = parseFileIndex(await readFile(current.path, "utf8"));
+    // Prepare each new generation once. The indexer uses loadFileIndex and skips this work.
+    await prepareIndexPartitions(state.entries, docFor, () => reader !== current);
     current.snapshot = { stamp, state, checkedAt: Date.now() };
     return state;
   } catch {

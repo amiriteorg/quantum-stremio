@@ -6,7 +6,7 @@ import { createHttp } from "../core/http.js";
 import { createLogger } from "../core/logger.js";
 import { searchAdultIndexOnly } from "../sources/files/index.js";
 import { indexSource } from "../sources/files/index-source.js";
-import { saveFileIndex, type FileIndexEntry } from "../sources/files/index-store.js";
+import { indexSnapshot, saveFileIndex, type FileIndexEntry } from "../sources/files/index-store.js";
 
 // Exercise the actual source and catalog readers, including the first query after a minute.
 // Only the wall clock advances. Durations use the monotonic clock.
@@ -36,6 +36,27 @@ export async function benchmarkStremio(count: number): Promise<void> {
       http: createHttp(),
       baseUrl: "https://example.test",
     };
+    if (process.argv.includes("--first-page")) {
+      const { buildServer } = await import("../server/app.js");
+      const app = buildServer({ envConfig: normalizeConfig({ files: { enabled: false } }), alertWebhook: null });
+      try {
+        await app.ready();
+        const started = performance.now();
+        const snapshot = await indexSnapshot();
+        if (snapshot.entries.length !== count) throw new Error("unexpected index size");
+        console.log("load ms", Math.round(performance.now() - started));
+        for (const q of ["Quiet Harbor", "Quiet Harbor", "Studio Scene", "Harrbor"]) {
+          const start = performance.now();
+          const response = await app.inject({ url: "/files?q=" + encodeURIComponent(q) });
+          if (response.statusCode !== 200) throw new Error("file search failed");
+          console.log(q, "ms", (performance.now() - start).toFixed(1), "bytes", response.rawPayload.length);
+        }
+        console.log("peak RSS KiB", process.resourceUsage().maxRSS);
+      } finally {
+        await app.close();
+      }
+      return;
+    }
     const queries = {
       safe: () => indexSource.search({ type: "movie", title: "Quiet Harbor" }, ctx, 30),
       adult: () => indexSource.search({ type: "movie", title: "Studio Scene", adult: true }, ctx, 30),

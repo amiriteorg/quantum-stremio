@@ -10,6 +10,7 @@ import { libraryCandidates } from "../debrid/library.js";
 import { scheduleWarmCache } from "../debrid/warm.js";
 import { buildAdultProviders, buildSources, isPublicTorrentSource } from "../sources/index.js";
 import type { AdultScene, SourceContext } from "../sources/types.js";
+import { apibaySource, withApibayCooldown } from "../sources/torrent/apibay.js";
 import { recordSource } from "./source-stats.js";
 
 export interface SearchContext {
@@ -90,7 +91,7 @@ const PUBLIC_SEARCH_MS = 60_000;
 const publicSearches = new WeakMap<HttpClient, TtlCache<Candidate[]>>();
 
 async function searchSource({ source, query }: SourceCall, ctx: SourceContext, limit: number): Promise<Candidate[]> {
-  const fetchResults = async () => {
+  const measuredSearch = async () => {
     const started = performance.now();
     try {
       const found = await source.search(query, ctx, limit);
@@ -101,6 +102,7 @@ async function searchSource({ source, query }: SourceCall, ctx: SourceContext, l
       throw error;
     }
   };
+  const fetchResults = source === apibaySource ? () => withApibayCooldown(ctx, measuredSearch) : measuredSearch;
   // Never tie another request to a caller's cancellation or retain oversized searches.
   if (ctx.signal || limit > 100 || !isPublicTorrentSource(source)) return fetchResults();
   let cache = publicSearches.get(ctx.http);

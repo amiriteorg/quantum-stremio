@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createCache, cacheKey } from "../core/cache.js";
 import { HttpError } from "../core/http.js";
 import { pace } from "../core/pacer.js";
@@ -7,6 +8,7 @@ import type { DebridContext, DebridProvider, DebridResolveOptions } from "./type
 
 const BASE = "https://debrid-link.com/api/v2";
 
+const unavailableCacheRoute = createCache<boolean>({ max: 1000, ttlMs: 5 * 60_000 });
 const linkCache = createCache<ResolvedLink>({ max: 1200, ttlMs: 5 * 60 * 60_000 });
 const listCache = createCache<DlTorrent[]>({ max: 20, ttlMs: 30_000 });
 const materialCache = createCache<{ id: string }>({ max: 800, ttlMs: 24 * 60 * 60_000 });
@@ -66,6 +68,7 @@ async function request<T>(
   const send = () =>
     ctx.http.json<DlEnvelope<T>>(`${BASE}${path}`, {
       method: init.method ?? "GET",
+      retries: 0,
       headers: {
         ...headers(ctx.key),
         ...(init.json !== undefined ? { "content-type": "application/json" } : {}),
@@ -81,8 +84,8 @@ async function request<T>(
   } catch (error) {
     const retriable =
       error instanceof HttpError && (error.status === 429 || error.status === 503) && !ctx.signal?.aborted;
-    if (!retriable) throw describeError(error);
-    await sleep(Math.min(2_000, error.retryAfterMs() ?? 400), ctx.signal);
+    if (!retriable || (error.retryAfterMs() ?? 0) > 2_000) throw describeError(error);
+    await sleep(error.retryAfterMs() ?? 400, ctx.signal);
     await pace(`dl:${ctx.key}`, 180);
     try {
       envelope = await send();
@@ -206,7 +209,10 @@ export const debridLinkProvider: DebridProvider = {
   async checkCached(hashes, ctx): Promise<Map<string, CachedResult>> {
     const out = new Map<string, CachedResult>();
     if (!hashes.length) return out;
+    const account = createHash("sha256").update(ctx.key).digest("base64url");
+    if (unavailableCacheRoute.get(account)) return out;
     for (let i = 0; i < hashes.length; i += 20) {
+      if (ctx.signal?.aborted) break;
       const batch = hashes.slice(i, i + 20);
       try {
         const value = await request<Record<string, unknown>>(
@@ -227,7 +233,13 @@ export const debridLinkProvider: DebridProvider = {
           out.set(hash, { cached });
         }
       } catch (error) {
+        // A missing endpoint is not a cache miss. Leave the account's other APIs available.
+        if (error instanceof HttpError && error.status === 404 && /"error"\s*:\s*"unknowR"/.test(error.body)) {
+          unavailableCacheRoute.set(account, true);
+          break;
+        }
         ctx.logger.debug({ err: String(error) }, "Debrid-Link cache check failed");
+        if (error instanceof HttpError && [401, 403, 429, 503].includes(error.status)) break;
       }
     }
     return out;
@@ -288,6 +300,7 @@ export const debridLinkProvider: DebridProvider = {
 };
 
 export function resetDebridLinkCachesForTests(): void {
+  unavailableCacheRoute.clear();
   linkCache.clear();
   listCache.clear();
   materialCache.clear();

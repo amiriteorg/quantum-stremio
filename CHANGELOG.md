@@ -9,6 +9,13 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
+- File search prepares safe and opt-in views while loading the index. The first three safe
+  result pages reuse the ranking for the hidden result count. Typo matching scans words
+  without keeping token arrays for the whole index.
+- APIBay pauses after throttling while cached hits and other sources remain available.
+  TorBox requests reserve one slot per attempt. Debrid-Link skips repeated cache checks
+  for five minutes per account when the service reports an unknown route.
+
 - Stremio streams, catalogs and file search now reuse the same validated file index across
   unchanged refresh checks. Repeated public torrent searches share results for up to one minute.
   Provider availability, user libraries and rankings stay separate.

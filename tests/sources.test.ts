@@ -749,3 +749,67 @@ test("Cinemeta coalesces concurrent episode metadata requests and retries a fail
   assert.deepEqual((await meta(3))?.genres, ["Drama"]);
   assert.equal(calls, 2);
 });
+
+test("APIBay respects Retry-After, preserves cached hits and lets one query probe recovery", async (t) => {
+  const { collectCandidates } = await import("../src/pipeline/search.js");
+  const { HttpError } = await import("../src/core/http.js");
+  const { sourceHealth, resetSourceStats } = await import("../src/pipeline/source-stats.js");
+  resetSourceStats();
+  t.after(resetSourceStats);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const config = normalizeConfig({
+    torrent: { knaben: false, yts: false, bitsearch: false, torrentscsv: false, archive: false },
+    files: { enabled: false },
+  });
+  let calls = 0;
+  const row = { id: "1", name: "Harbor.2024.1080p", info_hash: "a".repeat(40), category: 201 };
+  const http = fakeHttp((url) => {
+    if (++calls === 2) throw new HttpError("busy", 429, "", url, new Headers({ "retry-after": "45" }));
+    return { json: [row] };
+  });
+  const search = (title: string, client = http) => collectCandidates(config, { type: "movie", title }, ctx(client));
+  assert.equal((await search("Harbor")).length, 1);
+  assert.deepEqual(await search("Limited"), []);
+  now += 44_999;
+  assert.equal((await search("Harbor")).length, 1);
+  assert.deepEqual(await search("Skipped"), []);
+  assert.equal(
+    (
+      await search(
+        "Skipped",
+        fakeHttp(() => ({ json: [row] })),
+      )
+    ).length,
+    1,
+  );
+  assert.equal(calls, 2);
+  assert.equal(sourceHealth().find((s) => s.id === "apibay")?.requests, 3);
+  now++;
+  const attempts = await Promise.all([search("Skipped"), search("Concurrent")]);
+  assert.deepEqual(
+    attempts.map((rows) => rows.length),
+    [1, 0],
+  );
+  assert.equal((await search("Concurrent")).length, 1);
+  assert.equal(calls, 4);
+});
+
+test("APIBay cooldown grows on repeated throttling and an aborted probe cannot lock it", async (t) => {
+  const { HttpError } = await import("../src/core/http.js");
+  const { withApibayCooldown } = await import("../src/sources/torrent/apibay.js");
+  const context = ctx(fakeHttp(() => ({ json: [] })));
+  const fail = async () => {
+    throw new HttpError("busy", 429, "", "https://example.test");
+  };
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  await assert.rejects(withApibayCooldown(context, fail), /busy/);
+  now += 30_000;
+  await assert.rejects(withApibayCooldown(context, fail), /busy/);
+  now += 59_999;
+  await assert.rejects(withApibayCooldown(context, fail), /cooldown/);
+  now++;
+  await assert.rejects(withApibayCooldown({ ...context, signal: AbortSignal.abort() }, fail), /busy/);
+  assert.deepEqual(await withApibayCooldown(context, async () => []), []);
+});

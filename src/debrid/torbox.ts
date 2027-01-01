@@ -54,12 +54,15 @@ async function request<T>(
   const send = () =>
     ctx.http.json<TorboxEnvelope<T>>(url, {
       method: init.method ?? "GET",
+      retries: 0,
       headers: headers(ctx.key),
       ...(init.body ? { body: init.body } : {}),
       timeoutMs: init.timeoutMs ?? 22_000,
       signal: ctx.signal,
     });
-  await pace(`tb:${ctx.key}`, 140);
+  // Reserve exactly one slot per HTTP attempt, including cache batches and creates.
+  const interval = init.method === "POST" ? 160 : 140;
+  await pace(`tb:${ctx.key}`, interval);
   let envelope: TorboxEnvelope<T>;
   try {
     envelope = await send();
@@ -67,9 +70,9 @@ async function request<T>(
     // TorBox answers 429/503 with `Retry-After`; one short retry keeps a search from failing.
     const retry = error instanceof HttpError ? error.retryAfterMs() : undefined;
     const retriable = error instanceof HttpError && (error.status === 429 || error.status === 503);
-    if (!retriable || ctx.signal?.aborted) throw describeError(error);
-    await sleep(Math.min(2_000, retry ?? 400), ctx.signal);
-    await pace(`tb:${ctx.key}`, 140);
+    if (!retriable || ctx.signal?.aborted || (retry ?? 0) > 2_000) throw describeError(error);
+    await sleep(retry ?? 400, ctx.signal);
+    await pace(`tb:${ctx.key}`, interval);
     try {
       envelope = await send();
     } catch (retryError) {
@@ -145,7 +148,6 @@ async function createTorrent(ctx: DebridContext, magnet: string, cachedOnly: boo
   form.append("seed", "3");
   form.append("allow_zip", "false");
   if (cachedOnly) form.append("add_only_if_cached", "true");
-  await pace(`tb:${ctx.key}`, 160);
   const data = await request<{ torrent_id?: number; id?: number }>(ctx, "/torrents/createtorrent", {
     method: "POST",
     body: form,
@@ -304,7 +306,6 @@ async function createUsenet(ctx: DebridContext, candidate: Candidate): Promise<s
     form.append("link", candidate.nzbUrl);
   }
   form.append("post_processing", "-1");
-  await pace(`tb:${ctx.key}`, 160);
   const data = await request<{ usenetdownload_id?: number; usenet_id?: number; id?: number }>(
     ctx,
     "/usenet/createusenetdownload",
@@ -385,7 +386,6 @@ export async function webDownloadLink(
 ): Promise<ResolvedLink | undefined> {
   // TorBox documents this endpoint as application/x-www-form-urlencoded.
   const form = new URLSearchParams({ link });
-  await pace(`tb:${ctx.key}`, 160);
   const created = await request<{ webdownload_id?: number; web_id?: number; id?: number }>(
     ctx,
     "/webdl/createwebdownload",
@@ -456,9 +456,9 @@ export const torboxProvider: DebridProvider = {
     const out = new Map<string, CachedResult>();
     if (!hashes.length) return out;
     for (let i = 0; i < hashes.length; i += 50) {
+      if (ctx.signal?.aborted) break;
       const batch = hashes.slice(i, i + 50);
       try {
-        await pace(`tb:${ctx.key}`, 140);
         const data = await request<
           Array<{ hash?: string; files?: TorboxFile[] }> | Record<string, { files?: TorboxFile[] } | null> | null
         >(ctx, `/torrents/checkcached?hash=${encodeURIComponent(batch.join(","))}&format=list&list_files=true`, {
@@ -485,11 +485,14 @@ export const torboxProvider: DebridProvider = {
             });
           }
         }
+        // Only a completed check can establish a negative result for the account memo.
+        for (const hash of batch) if (!out.has(hash.toLowerCase())) out.set(hash, { cached: false });
       } catch (error) {
         ctx.logger.debug({ err: String(error) }, "TorBox cache check failed");
+        break;
       }
     }
-    for (const hash of hashes) if (!out.has(hash)) out.set(hash, { cached: false });
+
     return out;
   },
   async resolve(candidate, query, ctx, opts): Promise<ResolvedLink> {

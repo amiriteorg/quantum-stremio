@@ -1543,3 +1543,37 @@ test("an encrypted link edited on Configure keeps masked address credentials (pa
     await app.close();
   }
 });
+
+test("safe pages keep their ordering across the hidden-count window", async () => {
+  const { saveFileIndex } = await import("../src/sources/files/index-store.js");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const dir = await mkdtemp(join(tmpdir(), "quantum-pages-"));
+  const previous = process.env.FILE_INDEX_FILE;
+  process.env.FILE_INDEX_FILE = join(dir, "index.json");
+  const app = buildServer({ logger, envConfig: normalizeConfig({ files: { enabled: false } }) });
+  try {
+    const entries = Array.from({ length: 242 }, (_, i) => ({
+      url: `https://filejoker.net/abcdef1234${i}/clip.mkv`,
+      title: `Quiet.Harbor.Release${i}.2024.1080p.mkv`,
+      hoster: "filejoker" as const,
+      addedAt: 1000 - i,
+      source: i === 0 ? "Adult" : "Movies",
+    }));
+    await saveFileIndex({ entries, updatedAt: 1 });
+    for (const page of [3, 4, 5]) {
+      const { body, statusCode } = await app.inject({ url: `/files?q=harbor&p=${page}` });
+      assert.equal(statusCode, 200);
+      assert.ok(body.includes(`Release${60 * (page - 1) + 1}.`));
+      assert.ok(body.includes(`Release${Math.min(241, 60 * page)}.`));
+      assert.ok(!body.includes(`Release${60 * (page - 1)}.`));
+      assert.ok(!body.includes("Release0."));
+    }
+  } finally {
+    await app.close();
+    if (previous === undefined) delete process.env.FILE_INDEX_FILE;
+    else process.env.FILE_INDEX_FILE = previous;
+    await rm(dir, { recursive: true, force: true });
+  }
+});

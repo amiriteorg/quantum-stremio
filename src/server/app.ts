@@ -1218,17 +1218,19 @@ export function buildServer(opts: ServerOptions = {}): FastifyInstance {
             page,
           },
         );
-    const searched = q ? searchFileIndex(visible, q, searchOpts) : [];
+    // Safe mode already needs the top 200 for its hidden count. Use that same ranking
+    // for complete pages inside the window, including the lookahead for the next page.
+    const countOpts = { ...searchOpts, offset: 0, limit: 200 };
+    const safeHits = q && !adult ? searchFileIndex(visible, q, countOpts) : undefined;
+    const end = searchOpts.offset + searchOpts.limit;
+    const searched =
+      safeHits && end <= countOpts.limit
+        ? safeHits.slice(searchOpts.offset, end)
+        : q
+          ? searchFileIndex(visible, q, searchOpts)
+          : [];
     const indexedEntries = q ? searched.slice(0, pageSize) : (browse?.entries ?? []);
-    // Tell safe-mode visitors that more exists, without showing any of it.
-    const hidden =
-      q && !adult
-        ? Math.max(
-            0,
-            searchFileIndex(state.entries, q, { ...searchOpts, offset: 0, limit: 200 }).length -
-              searchFileIndex(visible, q, { ...searchOpts, offset: 0, limit: 200 }).length,
-          )
-        : 0;
+    const hidden = safeHits ? Math.max(0, searchFileIndex(state.entries, q, countOpts).length - safeHits.length) : 0;
     if (sort === "newest") indexedEntries.sort((a, b) => b.addedAt - a.addedAt);
     const indexed = indexedEntries.map((entry) => entryToView(base, entry, viewConfig, q || undefined));
     const seen = new Set(live.map((view) => view.pageUrl).filter(Boolean));
@@ -1807,7 +1809,9 @@ ${items
     return reply.send({ error: message });
   });
 
-  if (opts.scheduleIndexRefresh && envConfig.files?.index?.enabled !== false && hasIndexSources(envConfig, presets)) {
+  // Warm read-only deployments too, even when no refresh sources are configured.
+  const startupIndex = opts.scheduleIndexRefresh ? getIndex() : undefined;
+  if (startupIndex && envConfig.files?.index?.enabled !== false && hasIndexSources(envConfig, presets)) {
     const hours = envConfig.files?.index?.refreshHours ?? 6;
     const refresh = async (): Promise<void> => {
       try {
@@ -1847,7 +1851,7 @@ ${items
       }, delayMs);
       initialRefresh.unref?.();
     };
-    void getIndex()
+    void startupIndex
       .then((state) => {
         const age = state.updatedAt ? Date.now() - state.updatedAt : Number.POSITIVE_INFINITY;
         schedule(state.entries.length && age < intervalMs ? Math.max(5_000, intervalMs - age) : 5_000);

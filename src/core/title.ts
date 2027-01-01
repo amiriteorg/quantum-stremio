@@ -100,13 +100,17 @@ export function tokenize(value: string): string[] {
     .filter((token) => token.length > 0);
 }
 
+export function isSignificantToken(token: string): boolean {
+  return token.length > 1 && !STOPWORDS.has(token);
+}
+
 export function significantTokens(value: string): string[] {
-  return tokenize(value).filter((t) => t.length > 1 && !STOPWORDS.has(t));
+  return tokenize(value).filter(isSignificantToken);
 }
 
 /** Significant tokens from a string that is already `normalizeText`-normalised. */
 export function tokensFromNormalized(normalized: string): string[] {
-  return normalized.split(" ").filter((token) => token.length > 1 && !STOPWORDS.has(token));
+  return normalized.split(" ").filter(isSignificantToken);
 }
 
 /** Quality tag only: the hot path for index search does not need the full release parse. */

@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import type { Candidate } from "../../core/types.js";
 import type { FileIndexEntry } from "./index-store.js";
 
@@ -93,10 +94,10 @@ function safeDecode(value: string): string {
 
 /** An index entry may appear in safe mode. */
 export function isSafeIndexEntry(entry: Pick<FileIndexEntry, "title" | "source" | "url">): boolean {
-  if (ADULT_ONLY_HOST.test(hostOf(entry.url))) return false;
+  if (ADULT_SOURCE.test(entry.source) || ADULT_ONLY_HOST.test(hostOf(entry.url))) return false;
   const filename = safeDecode(entry.url.split("/").pop() ?? "").replace(/\.html?$/i, "");
   const text = `${entry.title} ${filename}`;
-  return !isAdultText(text, entry.source) && (looksMainstream(entry.title) || looksMainstream(filename));
+  return !isAdultText(text) && (looksMainstream(entry.title) || looksMainstream(filename));
 }
 
 /** A live search candidate may appear in safe mode. Live sources are already non-adult in safe mode. */
@@ -105,13 +106,41 @@ export function isSafeCandidate(candidate: Pick<Candidate, "title" | "sourceLabe
   return !isAdultText(candidate.title, candidate.sourceLabel);
 }
 
-const partitions = new WeakMap<FileIndexEntry[], { safe: FileIndexEntry[]; other: FileIndexEntry[] }>();
+interface Partitions {
+  safe: FileIndexEntry[];
+  other: FileIndexEntry[];
+}
+const partitions = new WeakMap<FileIndexEntry[], Partitions>();
+
+function classify(parts: Partitions, entry: FileIndexEntry): void {
+  (isSafeIndexEntry(entry) ? parts.safe : parts.other).push(entry);
+}
+
+/** Build both views before publishing a snapshot. Yield regularly so unrelated routes can run. */
+export async function prepareIndexPartitions(
+  entries: FileIndexEntry[],
+  prepare: (entry: FileIndexEntry) => void,
+  obsolete: () => boolean,
+): Promise<void> {
+  const parts: Partitions = { safe: [], other: [] };
+  let deadline = performance.now() + 6;
+  for (const [i, entry] of entries.entries()) {
+    prepare(entry);
+    classify(parts, entry);
+    if (i % 256 === 255 && performance.now() >= deadline) {
+      await setImmediate();
+      if (obsolete()) return;
+      deadline = performance.now() + 6;
+    }
+  }
+  partitions.set(entries, parts);
+}
 
 function splitEntries(entries: FileIndexEntry[]) {
   let parts = partitions.get(entries);
   if (!parts) {
     parts = { safe: [], other: [] };
-    for (const entry of entries) (isSafeIndexEntry(entry) ? parts.safe : parts.other).push(entry);
+    for (const entry of entries) classify(parts, entry);
     partitions.set(entries, parts);
   }
   return parts;

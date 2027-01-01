@@ -814,3 +814,30 @@ test("Offcloud: 429 on cloud add retries once and malformed add fails cleanly", 
     /Offcloud did not return a request id/,
   );
 });
+
+test("Debrid-Link skips unavailable cache routes per account without caching false misses", async () => {
+  resetDebridLinkCachesForTests();
+  const hashes = Array.from({ length: 42 }, (_, i) => String(i).padStart(40, "0"));
+  const http = jsonHttp((url, opts) => {
+    assert.equal(opts?.retries, 0);
+    if (http.calls.length === 1) throw new HttpError("404", 404, '{"error":"unknowR"}', url);
+    return { success: true, value: { [hashes[0]!]: true } };
+  });
+  assert.equal((await debridLinkProvider.checkCached(hashes, ctx(http, "one"))).size, 0);
+  assert.equal((await debridLinkProvider.checkCached(hashes, ctx(http, "one"))).size, 0);
+  assert.equal(http.calls.length, 1);
+  const other = await debridLinkProvider.checkCached(hashes.slice(0, 1), ctx(http, "two"));
+  assert.equal(other.get(hashes[0]!)?.cached, true);
+  assert.equal(http.calls.length, 2);
+  resetDebridLinkCachesForTests();
+});
+
+test("TorBox leaves throttled batches unknown, without retrying before Retry-After", async () => {
+  const hashes = Array.from({ length: 55 }, (_, i) => String(i).padStart(40, "0"));
+  const http = jsonHttp((url) => {
+    throw new HttpError("busy", 429, "{}", url, new Headers({ "retry-after": "120" }));
+  });
+  assert.equal((await torboxProvider.checkCached(hashes, ctx(http, "limited"))).size, 0);
+  assert.equal(http.calls.length, 1);
+  assert.equal(http.calls[0]?.opts?.retries, 0);
+});
