@@ -114,6 +114,14 @@ export function isVideoFile(name: string): boolean {
   return VIDEO_EXTENSIONS.has(extensionOf(name));
 }
 
+/** These hosts expose folders and still images alongside individual videos. */
+export function nonVideoLink(hoster: string | undefined, url: string, title: string): boolean {
+  if (hoster === "bunkr" && /^https?:\/\/[^/]+\/(?:a|i)\//i.test(url)) return true;
+  if (hoster === "mega" && /^https?:\/\/[^/]+\/folder\//i.test(url)) return true;
+  const still = /\.(?:jpe?g|png|gif|webp|avif|pdf|srt|vtt|nfo|txt)(?:\.html?)?(?:[?#]|$)/i;
+  return still.test(title) || still.test(url);
+}
+
 export function stripExtension(name: string): string {
   return name.replace(/\.[a-z0-9]{2,5}$/i, "");
 }

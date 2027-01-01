@@ -143,7 +143,10 @@ async function handleMetaInner(
           .filter(Boolean)
           .join(" · "))
       : "";
-    const poster = candidate.poster ?? art?.poster ?? extra?.poster;
+    const poster =
+      candidate.poster === deps.baseUrl + "/assets/adult-cover.png"
+        ? (art?.poster ?? candidate.poster)
+        : (candidate.poster ?? art?.poster ?? extra?.poster);
     const background = candidate.background ?? art?.background ?? extra?.background;
     return {
       meta: {

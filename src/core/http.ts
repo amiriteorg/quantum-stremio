@@ -7,6 +7,8 @@ export interface HttpOptions {
   headers?: Record<string, string>;
   body?: BodyInit | null;
   timeoutMs?: number;
+  /** Stop the connect timer once headers arrive. The media proxy enforces an idle deadline. */
+  streaming?: boolean;
   signal?: AbortSignal;
   retries?: number;
   /** Throw on non-2xx (default true). */
@@ -63,21 +65,6 @@ async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function combineSignals(signals: Array<AbortSignal | undefined>): AbortSignal | undefined {
-  const real = signals.filter((s): s is AbortSignal => Boolean(s));
-  if (!real.length) return undefined;
-  if (real.length === 1) return real[0];
-  const controller = new AbortController();
-  for (const signal of real) {
-    if (signal.aborted) {
-      controller.abort(signal.reason);
-      break;
-    }
-    signal.addEventListener("abort", () => controller.abort(signal.reason), { once: true });
-  }
-  return controller.signal;
-}
-
 export function createHttp(fetchImpl: FetchLike = fetch, userAgent = DEFAULT_UA): HttpClient {
   /**
    * Follow redirects by hand, checking each destination, for `publicOnly` requests. Like fetch's
@@ -123,7 +110,8 @@ export function createHttp(fetchImpl: FetchLike = fetch, userAgent = DEFAULT_UA)
         continue;
       }
       if (!response.ok && opts.throwOnError !== false && !isRedirect) {
-        const text = await response.text().catch(() => "");
+        if (opts.streaming) await response.body?.cancel().catch(() => {});
+        const text = opts.streaming ? "" : await response.text().catch(() => "");
         throw new HttpError(`HTTP ${response.status} for ${current.host}`, response.status, text.slice(0, 500), target);
       }
       return response;
@@ -137,8 +125,12 @@ export function createHttp(fetchImpl: FetchLike = fetch, userAgent = DEFAULT_UA)
     const retries = opts.retries ?? (method === "GET" || method === "HEAD" ? 1 : 0);
     let lastError: unknown;
     for (let attempt = 0; attempt <= retries; attempt++) {
-      const timeout = AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_TIMEOUT);
-      const signal = combineSignals([timeout, opts.signal]);
+      const ms = opts.timeoutMs ?? DEFAULT_TIMEOUT;
+      const controller = opts.streaming ? new AbortController() : undefined;
+      const timer =
+        controller && setTimeout(() => controller.abort(new DOMException("Connection timeout", "TimeoutError")), ms);
+      const timeout = controller?.signal ?? AbortSignal.timeout(ms);
+      const signal = opts.signal ? AbortSignal.any([timeout, opts.signal]) : timeout;
       try {
         const response = await fetchImpl(url, {
           method,
@@ -152,7 +144,8 @@ export function createHttp(fetchImpl: FetchLike = fetch, userAgent = DEFAULT_UA)
           redirect: opts.redirect ?? "follow",
         });
         if (!response.ok && opts.throwOnError !== false) {
-          const body = await response.text().catch(() => "");
+          if (opts.streaming) await response.body?.cancel().catch(() => {});
+          const body = opts.streaming ? "" : await response.text().catch(() => "");
           throw new HttpError(
             `HTTP ${response.status} for ${new URL(url).host}${new URL(url).pathname}`,
             response.status,
@@ -174,6 +167,8 @@ export function createHttp(fetchImpl: FetchLike = fetch, userAgent = DEFAULT_UA)
         // Honour `Retry-After` when the server sends one, but never stall a stream request for long.
         const wait = error instanceof HttpError ? Math.min(2_000, error.retryAfterMs() ?? 0) : 0;
         await sleep(wait || 180 * (attempt + 1));
+      } finally {
+        clearTimeout(timer);
       }
     }
     throw lastError instanceof Error ? lastError : new Error(String(lastError));

@@ -7,7 +7,7 @@
  * the operator's upstream quotas. Static assets and `/health` are never limited.
  */
 
-export type RateGroup = "addon" | "play" | "search" | "image" | "page" | "check";
+export type RateGroup = "addon" | "play" | "media" | "search" | "image" | "page" | "check";
 
 /** Requests per minute per client for each group. */
 export const DEFAULT_LIMITS: Record<RateGroup, number> = {
@@ -15,6 +15,8 @@ export const DEFAULT_LIMITS: Record<RateGroup, number> = {
   addon: 240,
   // Opening a stream or a hoster link.
   play: 60,
+  // HLS segments, manifest refreshes and range reads must not exhaust the start budget.
+  media: 360,
   // File search, the JSON API, feeds and poster lookups (one page shows ~20 posters).
   search: 120,
   // Proxied images: catalogue art scrolls fast.
@@ -44,6 +46,7 @@ export function rateGroupFor(method: string, path: string): RateGroup | undefine
   if (p.startsWith("/img/") || p === "/files/poster" || p === "/files/adult-poster" || p.startsWith("/files/preview/"))
     return "image";
   if (p === "/api/keys/check") return "check";
+  if (p.startsWith("/x/")) return "media";
   if (/^\/(?:[^/]+\/)?(?:p|d|x|l)\/[^/]+$/.test(p)) return "play";
   if (p === "/files" || p.startsWith("/files/") || p.startsWith("/api/") || p === "/opensearch.xml")
     return method === "GET" && p === "/files/adult" ? "page" : "search";

@@ -1488,3 +1488,52 @@ test("direct adult catalog requests with adult mode disabled perform no searches
   }
   assert.deepEqual(calls, []);
 });
+
+test("Tube uses the listing image paired with the same video and ignores unrelated anchors", async () => {
+  const { parseTubeListing } = await import("../src/sources/adult/web.js");
+  const html = `<a href="/view_video.php?viewkey=first" title="First &amp; Last"><img data-image="https://images.example/first.jpg?a=1&amp;b=2" src="data:image/gif;base64,abc"></a>
+ <a href="https://bad.example/view_video.php?viewkey=bad"><img alt="External" src="https://images.example/bad.jpg"></a>
+ <a href="/view_video.php?viewkey=second" data-poster="https://images.example/second.jpg"><img alt="Second" src="https://images.example/logo.jpg"></a>
+ <a href="/view_video.php?viewkey=first"><img alt="Duplicate" src="https://images.example/other.jpg"></a>`;
+  const rows = parseTubeListing(html);
+  assert.deepEqual(
+    rows.map((x) => [x.title, x.poster]),
+    [
+      ["First & Last", "https://images.example/first.jpg?a=1&b=2"],
+      ["Second", "https://images.example/second.jpg"],
+    ],
+  );
+  assert.ok(rows.every((x) => x.webUrl?.startsWith("https://www.pornhub.com/view_video.php?viewkey=")));
+});
+
+test("main adult rows use host thumbnails and skip collections and stills before paging", async () => {
+  const { saveFileIndex } = await import("../src/sources/files/index-store.js");
+  const { resetIndexEntriesCache } = await import("../src/sources/files/index.js");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { rm } = await import("node:fs/promises");
+  const path = join(tmpdir(), `quantum-cards-${process.pid}.json`);
+  process.env.FILE_INDEX_FILE = path;
+  const entries = Array.from({ length: 24 }, (_, i) => ({
+    url: "https://bunkr.si/" + (i === 0 ? "a" : i === 1 ? "i" : "v") + "/item" + i,
+    title: "Example Scene " + i + ".mp4",
+    hoster: "bunkr" as const,
+    source: "PornBB HD Videos",
+    addedAt: 100 - i,
+  }));
+  try {
+    await saveFileIndex({ entries, updatedAt: Date.now() }, path);
+    resetIndexEntriesCache();
+    const deps = { http: fakeHttp(() => ({})), logger, baseUrl: "https://qntm.sh" };
+    const config = normalizeConfig({ adult: { enabled: true }, files: { enabled: true } });
+    for (const id of ["quantum-adult", "quantum-adult-recent", "quantum-adult-files"]) {
+      const rows = (await handleCatalog(config, "movie", id, {}, deps)).metas;
+      assert.equal(rows.length, 22);
+      assert.ok(rows.every((x) => x.poster?.startsWith("https://qntm.sh/files/preview/")));
+    }
+  } finally {
+    delete process.env.FILE_INDEX_FILE;
+    resetIndexEntriesCache();
+    await rm(path, { force: true });
+  }
+});

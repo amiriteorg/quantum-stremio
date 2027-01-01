@@ -1,3 +1,4 @@
+import { nonVideoLink } from "../../core/util.js";
 import { adultOnlyIndexEntries, entriesForMode, isSafeCandidate, safeIndexEntries } from "./safety.js";
 import { isBlockedContent } from "./blocklist.js";
 import type { Candidate, Config, SearchQuery } from "../../core/types.js";
@@ -249,6 +250,7 @@ export type RecentMode = "safe" | "adult" | "adultOnly" | "mixed";
 
 export interface RecentFilter {
   playableHosts?: ReadonlySet<HosterId>;
+  preferArt?: boolean;
   /** Only entries served by this hoster id (e.g. "filejoker"). */
   hoster?: string;
   /** Only entries whose title contains this word, case-insensitive. */
@@ -276,7 +278,7 @@ function recentList(entries: FileIndexEntry[], filter: RecentFilter, need: numbe
     if (filter.hoster && entry.hoster !== filter.hoster) continue;
     if (filter.word && !titleHasPhrase(entry.title, filter.word)) continue;
     if ((filter.quality || filter.kind) && !matchesFileFilters(entry, filter)) continue;
-    if (looksLikeHosterId(entry) || isArchive(entry)) continue;
+    if (looksLikeHosterId(entry) || isArchive(entry) || nonVideoLink(entry.hoster, entry.url, entry.title)) continue;
     const key = recentTitleKey(indexEntryTitle(entry));
     if (!key || seen.has(key)) continue;
     seen.add(key);
@@ -301,19 +303,46 @@ export async function indexedRecent(
     const start = Math.max(0, Math.trunc(offset));
     const take = Math.max(1, Math.min(200, Math.trunc(limit)));
     const need = start + take;
+    // Rank fixed windows so fetching the next page cannot reorder the previous one.
+    // Repeated post screenshots count only once within a window.
+    const adultRows = () => {
+      const window = 180;
+      const n = filter.preferArt ? Math.ceil(need / window) * window : need;
+      const rows = recentList(adultOnlyIndexEntries(entries), filter, n);
+      if (!filter.preferArt) return rows;
+      const out: FileIndexEntry[] = [];
+      for (let offset = 0; offset < rows.length; offset += window) {
+        const pictured: FileIndexEntry[] = [],
+          others: FileIndexEntry[] = [];
+        const seen = new Set<string>();
+        for (const entry of rows.slice(offset, offset + window)) {
+          const distinct = entry.image && !seen.has(entry.image);
+          if (entry.image) seen.add(entry.image);
+          (distinct || entry.hoster === "bunkr" || entry.hoster === "pixeldrain" ? pictured : others).push(entry);
+        }
+        out.push(...pictured, ...others);
+      }
+      return out;
+    };
+    const adultSet = new Set<FileIndexEntry>();
     let list: FileIndexEntry[] = [];
     if (mode === "mixed") {
       const safe = recentList(safeIndexEntries(entries), filter, need);
-      const adult = recentList(adultOnlyIndexEntries(entries), filter, need);
+      const adult = adultRows();
       for (let i = 0; i < Math.max(safe.length, adult.length) && list.length < need; i++) {
         if (safe[i]) list.push(safe[i]!);
-        if (adult[i]) list.push(adult[i]!);
+        if (adult[i]) {
+          list.push(adult[i]!);
+          adultSet.add(adult[i]!);
+        }
       }
     } else {
-      const pool = mode === "adultOnly" ? adultOnlyIndexEntries(entries) : entriesForMode(entries, mode);
-      list = recentList(pool, filter, need);
+      list = mode === "adultOnly" ? adultRows() : recentList(entriesForMode(entries, mode), filter, need);
     }
-    return list.slice(start, need).map((entry) => entryToCandidate(entry));
+    return list.slice(start, need).map((entry) => ({
+      ...entryToCandidate(entry),
+      ...(mode === "adultOnly" || adultSet.has(entry) ? { adult: true } : {}),
+    }));
   } catch {
     return [];
   }
@@ -328,7 +357,7 @@ export async function searchAdultIndexOnly(title: string, limit = 20): Promise<C
   try {
     const entries = adultOnlyIndexEntries((await indexSnapshot()).entries);
     return searchFileIndex(entries, title, { limit, minCoverage: 0.6 })
-      .filter((entry) => !isArchive(entry))
+      .filter((entry) => !isArchive(entry) && !nonVideoLink(entry.hoster, entry.url, entry.title))
       .map((entry) => entryToCandidate(entry, title));
   } catch {
     return [];
@@ -355,11 +384,14 @@ export async function searchFilesWithIndex(
       playableHosts: opts.playableHosts,
       hoster: opts.hoster,
       dedupe: true,
-    }).map((entry) => entryToCandidate(entry, query.title));
+    })
+      .filter((entry) => !nonVideoLink(entry.hoster, entry.url, entry.title))
+      .map((entry) => entryToCandidate(entry, query.title));
   } catch {
     indexed = [];
   }
   const live = (await liveSearch).filter((candidate) => {
+    if (candidate.webUrl && nonVideoLink(candidate.hoster, candidate.webUrl, candidate.title)) return false;
     if (opts.hoster && candidate.hoster !== opts.hoster) return false;
     if (opts.playableHosts && candidate.hoster && !hosterPlayable(candidate.hoster, config)) return false;
     return opts.adultOnly

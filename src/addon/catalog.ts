@@ -214,6 +214,25 @@ async function adultMetadata(config: Config, query: string, deps: CatalogDeps, l
   });
 }
 
+function withFileArt(candidate: Candidate, base: string, adult: boolean): Candidate {
+  const link = candidate.webUrl;
+  const indexed = candidate.sourceId === "index" ? candidate.poster : undefined;
+  if (link && (indexed || (!candidate.poster && hasHostPreview(link)))) {
+    return { ...candidate, poster: previewProxyUrl(base, link, indexed, adult ? "adult-inline" : undefined) };
+  }
+  if (candidate.poster) return candidate;
+  if (adult) return { ...candidate, poster: base + "/assets/adult-cover.png" };
+  if (!isSafeCandidate(candidate) || !looksMainstream(candidate.title)) return candidate;
+  const query = posterQueryFor(candidate.title);
+  if (!query) return candidate;
+  const params = new URLSearchParams({
+    t: query.title,
+    k: query.type,
+    ...(query.year ? { y: String(query.year) } : {}),
+  });
+  return { ...candidate, poster: base + "/files/poster?" + params.toString() };
+}
+
 function candidateToMeta(candidate: Candidate, adult = candidate.adult === true): AddonMeta {
   const detection = adult ? detectAdultRelease(candidate.title) : undefined;
   const tags = (candidate.tags?.length ? candidate.tags : (detection?.tags ?? [])).slice(0, adult ? 4 : 5);
@@ -413,7 +432,7 @@ async function handleCatalogInner(
           ? { poster: candidate.poster }
           : adult
             ? { poster: adultPosterRoute(deps.baseUrl, candidate.title) }
-            : {}),
+            : { poster: withFileArt(candidate, deps.baseUrl, false).poster }),
         ...(candidate.background ? { background: candidate.background } : {}),
         ...(candidate.parsed.quality ? { releaseInfo: candidate.parsed.quality } : {}),
         genres: adult
@@ -487,7 +506,7 @@ async function handleCatalogInner(
       };
       for (const candidate of indexCandidates) {
         if (hasStreamAccounts(config) && candidate.hoster && !hosterPlayable(candidate.hoster, config)) continue;
-        add(candidateToMeta(candidate, true));
+        add(candidateToMeta(withFileArt(candidate, deps.baseUrl, true), true));
       }
       for (const scene of scenes) add(sceneToMeta(scene));
       return out;
@@ -524,20 +543,20 @@ async function handleCatalogInner(
     const filter = fileGenreFilter(genre);
     let candidates: Candidate[] = [];
     try {
-      candidates = await indexedRecent(60, "adultOnly", skip, { ...filter, playableHosts: catalogHosts(config) });
+      candidates = await indexedRecent(60, "adultOnly", skip, {
+        ...filter,
+        preferArt: true,
+        playableHosts: catalogHosts(config),
+      });
       candidates = await enrichAdultCandidates(candidates, config, deps);
     } catch (error) {
       deps.logger.debug({ err: String(error) }, "adult file catalog failed");
     }
-    const withPreviews = candidates.map((candidate) => {
-      const link = candidate.webUrl;
-      if (!link) return candidate;
-      const fromIndex = candidate.sourceId === "index" ? candidate.poster : undefined;
-      if (!fromIndex && (candidate.poster || !hasHostPreview(link))) return candidate;
-      // A dead index image falls back to the neutral 18+ cover instead of a broken tile.
-      return { ...candidate, poster: previewProxyUrl(deps.baseUrl, link, fromIndex, "adult") };
-    });
-    return { metas: withPreviews.slice(0, 60).map((candidate) => candidateToMeta(candidate, true)) };
+    return {
+      metas: candidates
+        .slice(0, 60)
+        .map((candidate) => candidateToMeta(withFileArt(candidate, deps.baseUrl, true), true)),
+    };
   }
 
   if (id === "quantum-adult" || id === "quantum-adult-recent") {
@@ -617,14 +636,14 @@ async function handleCatalogInner(
       }
       const [tube, scenes] = await Promise.all([tubeScenes, metadata]);
       metas = dedupe([
-        ...found.map((candidate) => candidateToMeta(candidate, true)),
+        ...found.map((candidate) => candidateToMeta(withFileArt(candidate, deps.baseUrl, true), true)),
         ...tube.map(sceneToMeta),
         ...scenes.map(sceneToMeta),
       ]).slice(0, 60);
     } else {
-      const indexed = await indexedRecent(60, "adultOnly", skip, { word, playableHosts });
+      const indexed = await indexedRecent(60, "adultOnly", skip, { word, playableHosts, preferArt: true });
       metas = dedupe([
-        ...indexed.map((candidate) => candidateToMeta(candidate, true)),
+        ...indexed.map((candidate) => candidateToMeta(withFileArt(candidate, deps.baseUrl, true), true)),
         ...(await metadata).map(sceneToMeta),
       ]).slice(0, 60);
     }
@@ -719,6 +738,7 @@ async function handleCatalogInner(
         // of mainstream and adult rows instead of whichever refresh batch happened to be newest.
         candidates = await indexedRecent(60, adult ? "mixed" : "safe", skip, {
           ...recentFilter,
+          preferArt: true,
           playableHosts: catalogHosts(config),
         });
         if (adult && skip === 0) {
@@ -759,29 +779,9 @@ async function handleCatalogInner(
     if (hasStreamAccounts(config)) {
       candidates = candidates.filter((candidate) => !candidate.hoster || hosterPlayable(candidate.hoster, config));
     }
-    // Index previews (the publishing post's picture) and host thumbnails go through the
-    // pass-through preview route, so the server never keeps the pictures.
-    const withPreviews = candidates.map((candidate) => {
-      const link = candidate.webUrl;
-      if (!link) return candidate;
-      const fromIndex = candidate.sourceId === "index" ? candidate.poster : undefined;
-      if (!fromIndex && (candidate.poster || !hasHostPreview(link))) return candidate;
-      return { ...candidate, poster: previewProxyUrl(deps.baseUrl, link, fromIndex) };
-    });
-    // Mainstream releases without a post picture get a Cinemeta poster, resolved lazily by the
-    // poster route when Stremio asks for the image. Adult rows never get a poster lookup.
-    const withArt = withPreviews.map((candidate) => {
-      if (candidate.poster || !isSafeCandidate(candidate) || !looksMainstream(candidate.title)) return candidate;
-      const query = posterQueryFor(candidate.title);
-      if (!query) return candidate;
-      const params = new URLSearchParams({
-        t: query.title,
-        k: query.type,
-        ...(query.year ? { y: String(query.year) } : {}),
-      });
-      return { ...candidate, poster: `${deps.baseUrl}/files/poster?${params.toString()}` };
-    });
-    const metas = withArt.map((candidate) => candidateToMeta(candidate));
+    const metas = candidates.map((candidate) =>
+      candidateToMeta(withFileArt(candidate, deps.baseUrl, adult && !isSafeCandidate(candidate))),
+    );
     return { metas: browsing ? metas.slice(0, 60) : metas.slice(skip, skip + 60) };
   }
 

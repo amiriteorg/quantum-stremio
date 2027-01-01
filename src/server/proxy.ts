@@ -54,6 +54,37 @@ function isPlaylist(url: string, contentType: string | null): boolean {
   }
 }
 
+function headersForChild(headers: Record<string, string> | undefined, parent: string, child: string) {
+  if (!headers || new URL(parent).origin === new URL(child).origin) return headers;
+  return Object.fromEntries(
+    Object.entries(headers).filter(([key]) => /^(?:user-agent|referer|origin|accept)$/i.test(key)),
+  );
+}
+
+async function readPlaylist(response: Response): Promise<string | undefined> {
+  const reader = response.body?.getReader();
+  if (!reader) return undefined;
+  let expired = false;
+  const timer = setTimeout(() => {
+    expired = true;
+    void reader.cancel().catch(() => {});
+  }, 15_000);
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return expired ? undefined : Buffer.concat(chunks).toString("utf8");
+      size += value.byteLength;
+      if (size > 4 * 1024 * 1024) return undefined;
+      chunks.push(value);
+    }
+  } finally {
+    clearTimeout(timer);
+    await reader.cancel().catch(() => {});
+  }
+}
+
 function rewritePlaylist(body: string, baseUrl: string, target: string, headers?: Record<string, string>): string {
   let base: URL;
   try {
@@ -63,7 +94,8 @@ function rewritePlaylist(body: string, baseUrl: string, target: string, headers?
   }
   const rewrite = (uri: string): string => {
     try {
-      return proxyUrl(baseUrl, new URL(uri, base).toString(), headers);
+      const child = new URL(uri, base).toString();
+      return proxyUrl(baseUrl, child, headersForChild(headers, target, child));
     } catch {
       return uri;
     }
@@ -116,13 +148,14 @@ async function fetchKeepingAuth(
 ): Promise<Response> {
   // Targets can come from users' feeds and indexers: honour PRIVATE_URLS=block on every hop.
   if (!headers.authorization)
-    return http.raw(url, { headers, timeoutMs: 60_000, retries: 1, publicOnly: !allowPrivate });
+    return http.raw(url, { headers, streaming: true, timeoutMs: 60_000, retries: 1, publicOnly: !allowPrivate });
   const site = siteOf(new URL(url).hostname);
   let target = url;
   let sendHeaders = headers;
   for (let hop = 0; hop < 5; hop++) {
     const response = await http.raw(target, {
       headers: sendHeaders,
+      streaming: true,
       timeoutMs: 60_000,
       retries: 1,
       redirect: "manual",
@@ -169,7 +202,7 @@ export async function handleProxy(req: FastifyRequest, reply: FastifyReply, deps
 
   const headers: Record<string, string> = { ...(payload.h ?? {}) };
   const range = req.headers.range;
-  if (typeof range === "string") headers.range = range;
+  if (typeof range === "string" && !isPlaylist(payload.u, null)) headers.range = range;
 
   let upstream: Response;
   try {
@@ -181,14 +214,22 @@ export async function handleProxy(req: FastifyRequest, reply: FastifyReply, deps
   }
 
   const contentType = upstream.headers.get("content-type");
-  if (isPlaylist(payload.u, contentType)) {
-    const text = await upstream.text();
+  const finalUrl = upstream.url || payload.u;
+  if (isPlaylist(finalUrl, contentType) || isPlaylist(payload.u, contentType)) {
+    // Redirects can move the playlist to another directory or CDN. Use its actual base
+    // and never reattach private headers on a cross-origin redirect or child URI.
+    const childHeaders = headersForChild(payload.h, payload.u, finalUrl);
+    const text = await readPlaylist(upstream).catch(() => undefined);
+    if (text === undefined || !text.trimStart().startsWith("#EXTM3U")) {
+      reply.code(502).send("Invalid upstream playlist");
+      return;
+    }
     reply
       .code(upstream.status)
       .header("content-type", "application/vnd.apple.mpegurl")
       .header("cache-control", "no-cache")
       .headers(SAFE_HEADERS)
-      .send(rewritePlaylist(text, deps.baseUrl, payload.u, payload.h));
+      .send(rewritePlaylist(text, deps.baseUrl, finalUrl, childHeaders));
     return;
   }
 
@@ -220,6 +261,13 @@ export async function handleProxy(req: FastifyRequest, reply: FastifyReply, deps
   }
   if (upstream.status >= 300 && !MEDIA_TYPE.test(upstreamType)) out["content-type"] = "text/plain; charset=utf-8";
 
+  if (req.method === "HEAD") {
+    await upstream.body?.cancel().catch(() => {});
+    reply.hijack();
+    reply.raw.writeHead(upstream.status, out);
+    reply.raw.end();
+    return;
+  }
   if (!upstream.body) {
     reply.code(upstream.status).headers(out).send();
     return;
@@ -229,7 +277,11 @@ export async function handleProxy(req: FastifyRequest, reply: FastifyReply, deps
   // Readable, so write straight to the socket.
   reply.hijack();
   reply.raw.writeHead(upstream.status, out);
-  pipeline(Readable.fromWeb(upstream.body as never), reply.raw, (error) => {
+  const stream = Readable.fromWeb(upstream.body as never);
+  const idle = setTimeout(() => stream.destroy(new Error("Media stream stalled")), 60_000);
+  stream.on("data", () => idle.refresh());
+  pipeline(stream, reply.raw, (error) => {
+    clearTimeout(idle);
     if (error) {
       deps.logger.debug({}, "proxy stream ended early");
       reply.raw.destroy();

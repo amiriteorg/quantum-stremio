@@ -2,7 +2,7 @@ import { languageMatch } from "./languages.js";
 import { resolveFilters } from "./config.js";
 import { significantTokens, normalizeText, seasonEpisodeLabel } from "./title.js";
 import type { Candidate, Config, FiltersConfig, SearchQuery } from "./types.js";
-import { clamp, isVideoFile } from "./util.js";
+import { clamp, isVideoFile, nonVideoLink } from "./util.js";
 
 const SOURCE_TRUST: Record<string, number> = {
   yts: 0.04,
@@ -304,7 +304,7 @@ export function rankCandidates(
 export function candidateLooksPlayable(candidate: Candidate): boolean {
   if (candidate.protocol === "torrent") return Boolean(candidate.infoHash || candidate.magnet);
   if (candidate.protocol === "nzb") return Boolean(candidate.nzbUrl);
-  return Boolean(candidate.webUrl);
+  return !!candidate.webUrl && !nonVideoLink(candidate.hoster, candidate.webUrl, candidate.title);
 }
 
 export function candidateFileLooksVideo(candidate: Candidate): boolean {

@@ -1851,3 +1851,83 @@ test("concurrent play probes share one resolution only for the same token and cl
     resetTorboxCachesForTests();
   }
 });
+
+test("media continues past the response deadline, while a stalled connection still times out", async () => {
+  const { createHttp } = await import("../src/core/http.js");
+  let signal: AbortSignal | undefined;
+  const http = createHttp(async (_, init) => {
+    signal = init?.signal ?? undefined;
+    return new Response("media");
+  });
+  const result = await http.raw("https://cdn.example/video", { timeoutMs: 20, streaming: true });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(signal?.aborted, false);
+  assert.equal(await result.text(), "media");
+  const waiting = createHttp(
+    (_, init) =>
+      new Promise((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      }),
+  );
+  await assert.rejects(waiting.raw("https://cdn.example/video", { timeoutMs: 20, streaming: true, retries: 0 }), {
+    name: "TimeoutError",
+  });
+});
+
+test("HLS segments have a separate budget and resolve relative to the final playlist URL", async () => {
+  const { proxyUrl } = await import("../src/server/proxy.js");
+  const { open } = await import("../src/core/tokens.js");
+  const { rateGroupFor, DEFAULT_LIMITS } = await import("../src/server/rate-limit.js");
+  const http = fakeHttp(() => ({}));
+  http.raw = async () => {
+    const r = new Response("#EXTM3U\n#EXTINF:4,\npart.ts\n", {
+      headers: { "content-type": "application/vnd.apple.mpegurl" },
+    });
+    Object.defineProperty(r, "url", { value: "https://cdn.example/moved/list.m3u8" });
+    return r;
+  };
+  const app = buildServer({ http, logger, envConfig: normalizeConfig({}) });
+  try {
+    const path = new URL(
+      proxyUrl("https://qntm.sh", "https://origin.example/list.m3u8", { authorization: "secret", cookie: "private" }),
+    ).pathname;
+    const r = await app.inject({ url: path });
+    assert.equal(r.statusCode, 200);
+    const child = new URL(r.body.trim().split("\n").at(-1)!);
+    const p = open<{ u: string; h?: Record<string, string> }>(child.pathname.slice(3));
+    assert.equal(p.u, "https://cdn.example/moved/part.ts");
+    assert.equal(p.h?.authorization, undefined);
+    assert.equal(p.h?.cookie, undefined);
+    assert.equal(rateGroupFor("GET", child.pathname), "media");
+    assert.ok(DEFAULT_LIMITS.media > DEFAULT_LIMITS.play);
+    assert.equal(rateGroupFor("GET", "/p/token"), "play");
+  } finally {
+    await app.close();
+  }
+});
+
+test("a media HEAD probe releases the upstream body and keeps the file length", async () => {
+  const { proxyUrl } = await import("../src/server/proxy.js");
+  let cancelled = false;
+  const http = fakeHttp(() => ({}));
+  http.raw = async () =>
+    new Response(
+      new ReadableStream({
+        cancel() {
+          cancelled = true;
+        },
+      }),
+      { headers: { "content-type": "video/mp4", "content-length": "1234567" } },
+    );
+  const app = buildServer({ http, logger, envConfig: normalizeConfig({}) });
+  try {
+    const path = new URL(proxyUrl("https://qntm.sh", "https://cdn.example/movie.mp4")).pathname;
+    const res = await app.inject({ url: path, method: "HEAD" });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.headers["content-length"], "1234567");
+    assert.equal(res.rawPayload.length, 0);
+    assert.ok(cancelled);
+  } finally {
+    await app.close();
+  }
+});

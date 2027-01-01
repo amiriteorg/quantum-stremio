@@ -3,6 +3,26 @@
 Append entries at the top. Every entry records the observable symptom, measurement, cause, fix
 and current status.
 
+## 2027-01-01 — missing card artwork and interrupted playback (#31, #32)
+
+- At 05:03 UTC on e9a7291 the first adult page used the same generic image for
+  54 of 60 cards. All 60 Tube cards used it. The flat listing lacked thumbnails,
+  and the main adult row skipped the file preview path. The file catalogue also
+  offered collections and stills as videos. The index retains the original links.
+- The proxy's 60-second connection timer stayed attached to the response body.
+  HLS segments shared the budget for stream starts, and redirects left relative
+  segments pointing at the old directory. None of these require a play-route 5xx.
+  No individual customer's failing link was recorded.
+- Use matching listing artwork, host thumbnails and a stable window prioritising
+  distinct post images. Stop the connect timer on response and limit idle time
+  instead. Use the final playlist URL and strip private headers across origins.
+- In an isolated container a synthetic 64-second transfer delivered all 64 bytes.
+  Every fifth poster from the first 60 cards returned real image data on 12 of 12
+  Tube, 11 of 12 Adult and 12 of 12 mixed Files requests. Artwork and availability
+  still depend on upstream hosts. No paid downloads were started.
+- Regression command on the fix, using the original baseline
+  `./.agents/bin/eng redgreen --base e9a7291 --test "npm ci && npx tsx --test --test-name-pattern='media continues|HLS segments|Tube uses|main adult rows' tests/server.test.ts tests/adult.test.ts"`.
+
 ## 2027-01-01 — playback failures after selecting a result (#31)
 
 - At 02:40 UTC, revision 8599cee reported 13 server errors in 92 play requests and

@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { isValidImageUrl } from "../../core/images.js";
 import { createCache, cacheKey } from "../../core/cache.js";
 import type { HttpClient } from "../../core/http.js";
 import { parseReleaseName, queryMatches } from "../../core/title.js";
@@ -118,6 +119,7 @@ interface FlatEntry {
   url?: string;
   webpage_url?: string;
   thumbnail?: string;
+  thumbnails?: Array<{ url?: string }>;
   duration?: number;
   extractor?: string;
   extractor_key?: string;
@@ -154,10 +156,11 @@ function sceneFromEntry(entry: FlatEntry, siteKey: string): AdultScene | undefin
     rawRating !== undefined
       ? Math.round(Math.min(10, rawRating > 10 ? rawRating / 10 : rawRating) * 10) / 10
       : undefined;
+  const thumbnail = [entry.thumbnail, ...(entry.thumbnails ?? []).map((t) => t.url).reverse()].find(isValidImageUrl);
   const sceneId = `quantum:w:${packId({
     u: pageUrl,
     t: title,
-    ...(entry.thumbnail ? { p: entry.thumbnail } : {}),
+    ...(thumbnail ? { p: thumbnail } : {}),
     ...(entry.duration ? { d: Math.round(entry.duration / 60) } : {}),
     x: extractor,
     ...(tags.length ? { g: tags } : {}),
@@ -168,7 +171,7 @@ function sceneFromEntry(entry: FlatEntry, siteKey: string): AdultScene | undefin
     provider: "web",
     id: sceneId,
     title,
-    ...(entry.thumbnail ? { poster: entry.thumbnail } : {}),
+    ...(thumbnail ? { poster: thumbnail } : {}),
     ...(entry.duration ? { durationMinutes: Math.round(entry.duration / 60) } : {}),
     ...(parsed.year ? { year: parsed.year } : {}),
     performers: [],
@@ -255,6 +258,60 @@ async function apiSearch(siteKey: string, query: string, limit: number, ctx: Sou
   }
 }
 
+/** Flat extraction can omit every thumbnail. Read the listing once, keeping pictures
+ * scoped to the same video anchor. Never treat an ad or a foreign link as a scene. */
+export function parseTubeListing(html: string): AdultScene[] {
+  const scenes: AdultScene[] = [];
+  const seen = new Set<string>();
+  const attr = (tag: string, name: string) => {
+    const value = new RegExp(`\\s${name}\\s*=\\s*["']([^"']+)["']`, "i").exec(tag)?.[1];
+    return value ? decodeHtmlEntities(value).trim() : undefined;
+  };
+  for (const match of html.matchAll(/<a\b[^>]*>/gi)) {
+    const anchor = match[0];
+    const href = attr(anchor, "href");
+    if (!href?.includes("viewkey=")) continue;
+    let url: URL;
+    try {
+      url = new URL(href, "https://www.pornhub.com/");
+    } catch {
+      continue;
+    }
+    if (url.origin !== "https://www.pornhub.com" || url.pathname !== "/view_video.php") continue;
+    const key = url.searchParams.get("viewkey");
+    if (!key || !/^[\w-]{1,80}$/.test(key) || seen.has(key)) continue;
+    const block =
+      html.slice(match.index + anchor.length, match.index + anchor.length + 8192).split(/<\/?a\b/i, 1)[0] ?? "";
+    const img = block.match(/<img\b[^>]*>/i)?.[0] ?? "";
+    const title = attr(anchor, "title") ?? attr(img, "alt") ?? attr(img, "title");
+    const thumbnail = [
+      attr(anchor, "data-poster"),
+      attr(img, "data-image"),
+      attr(img, "data-mediumthumb"),
+      attr(img, "src"),
+    ]
+      .map((value) => (value?.startsWith("//") ? "https:" + value : value))
+      .find(isValidImageUrl);
+    if (!title || !thumbnail) continue;
+    const scene = sceneFromEntry(
+      { title, thumbnail, url: "https://www.pornhub.com/view_video.php?viewkey=" + key },
+      "pornhub",
+    );
+    if (scene) {
+      seen.add(key);
+      scenes.push(scene);
+    }
+  }
+  return scenes;
+}
+
+async function listingPage(ctx: SourceContext, page: number, query?: string): Promise<AdultScene[]> {
+  const url = query ? SITES.pornhub?.search(query) : SITES.pornhub?.browse?.(page);
+  if (!url) return [];
+  const { body } = await ctx.http.text(url, { timeoutMs: 4000, retries: 0, publicOnly: true, signal: ctx.signal });
+  return parseTubeListing(body);
+}
+
 /** A site's own trending/browse listing through yt-dlp (only sites with a flat browse URL). */
 async function browseSite(siteKey: string, limit: number, page: number, signal?: AbortSignal): Promise<AdultScene[]> {
   const site = SITES[siteKey];
@@ -274,7 +331,7 @@ async function browseSite(siteKey: string, limit: number, page: number, signal?:
 }
 
 /**
- * Browse scenes for the "Quantum · Tube" catalog row from PornHub's trending listing via yt-dlp.
+ * Browse scenes for the "Quantum · Tube" catalog row from the public listing with yt-dlp as a fallback.
  * Cached for ten minutes so scrolling and repeated opens stay instant; a missing binary leaves
  * the row empty rather than blocking it.
  */
@@ -286,22 +343,30 @@ export async function browseTubeScenes(
 ): Promise<AdultScene[]> {
   if (config.adult?.web?.enabled === false) return [];
   const sites = adultSites(config);
-  const key = cacheKey(["browse", sites.join(","), page, limit]);
+  const key = cacheKey(["browse", binary(), sites.join(","), page, limit]);
   return browseCache.getOrSet(key, 10 * 60_000, async () => {
     const results: AdultScene[] = [];
     if (sites.includes("pornhub") && (await ytdlpAvailable())) {
-      try {
-        const scenes = await Promise.race([
-          browseSite("pornhub", limit, page, ctx.signal).catch((error) => {
-            ctx.logger.debug({ err: String(error) }, "PornHub browse failed");
-            return [] as AdultScene[];
-          }),
-          sleep(8_000).then(() => [] as AdultScene[]),
-        ]);
-        results.push(...scenes);
-      } catch (error) {
-        ctx.logger.debug({ err: String(error) }, "PornHub browse failed");
-      }
+      // Each source page has about 40 cards. Keep source pages disjoint when
+      // building the 60-item Stremio page, and retain flat extraction as a fallback.
+      const pages = Math.ceil(limit / 40);
+      const listings = await Promise.all(
+        Array.from({ length: pages }, (_, i) => listingPage(ctx, (page - 1) * pages + i + 1).catch(() => [])),
+      );
+      results.push(...listings.flat());
+      if (!results.length)
+        try {
+          const scenes = await Promise.race([
+            browseSite("pornhub", limit, page, ctx.signal).catch((error) => {
+              ctx.logger.debug({ err: String(error) }, "PornHub browse failed");
+              return [] as AdultScene[];
+            }),
+            sleep(8_000).then(() => [] as AdultScene[]),
+          ]);
+          results.push(...scenes);
+        } catch (error) {
+          ctx.logger.debug({ err: String(error) }, "PornHub browse failed");
+        }
     }
     const seen = new Set<string>();
     return results
@@ -371,7 +436,14 @@ export function createWebAdultProvider(): AdultProvider {
             if (Date.now() > deadline) break;
             const batch = ytdlpKeys.slice(i, i + 4);
             const settled = await Promise.allSettled(
-              batch.map((site) => searchSite(site, query, maxPerSite, ctx.signal)),
+              batch.map(async (site) => {
+                if (site === "pornhub" && query) {
+                  const rows = await listingPage(ctx, 1, query).catch(() => []);
+                  const matches = rows.filter((scene) => queryMatches(query, [scene.title, ...scene.tags]));
+                  if (matches.length) return matches.slice(0, maxPerSite);
+                }
+                return searchSite(site, query, maxPerSite, ctx.signal);
+              }),
             );
             for (const result of settled) {
               if (result.status === "fulfilled") results.push(...result.value);

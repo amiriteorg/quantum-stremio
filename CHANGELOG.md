@@ -9,6 +9,12 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- Tube cards use listing thumbnails. The main adult and recent catalogues use the same
+  post and host images as the Files row. Mainstream torrent results can use Cinemeta art.
+- Stremio skips Bunkr albums, stills and Mega folders when selecting videos.
+- The proxy keeps active transfers open past one minute and closes idle transfers.
+  HLS follows playlist redirects and segment requests have a separate rate limit.
+
 - When a preview host stalls, opt-in file cards show the neutral 18+ cover after a
   short wait. The original picture can be retried after one minute.
 
