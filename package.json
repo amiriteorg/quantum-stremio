@@ -45,15 +45,15 @@
     "node": ">=20.6"
   },
   "dependencies": {
-    "fast-xml-parser": "^5.3.1",
-    "fastify": "^5.6.1",
+    "fast-xml-parser": "^5.12.2",
+    "fastify": "^5.12.10",
     "hls.js": "^1.7.5",
-    "lru-cache": "^11.2.2"
+    "lru-cache": "^11.6.8"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.11",
-    "@types/node": "^26.6.11",
-    "tsx": "^4.20.6",
-    "typescript": "^7.0.2"
+    "@biomejs/biome": "2.6.12",
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
   }
 }
